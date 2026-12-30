@@ -1,6 +1,7 @@
 import assert from "assert";
 import { __setPlayersForTest } from "../src/db.js";
 import { __setVerifierForTest, verifyToken } from "../src/identity.js";
+import { __resetLeaderboardForTest } from "../src/leaderboard.js";
 import { fakeLogin, fakePlayers, gym, join, sleep, testServer, until } from "./helpers.js";
 
 describe("identity and saves", () => {
@@ -86,8 +87,6 @@ describe("identity and saves", () => {
   });
   it("lists the top players and holds 16, not 17", async () => {
     fakePlayers([{ _id: "a", username: "Ann", wins: 9 }, { _id: "b", username: "Bo", wins: 4 }]);
-    const { __resetLeaderboardForTest } = await import("../src/leaderboard.js");
-    await sleep(100); // reads started by the previous test must not fill the cache after the reset
     __resetLeaderboardForTest();
     const room = await gym(srv);
     const a = await join(srv, room, { token: "account-b" });
