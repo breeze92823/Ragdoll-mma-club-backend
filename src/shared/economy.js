@@ -4,6 +4,7 @@
 // Everything costs Cash. There is no premium currency anywhere.
 import { LADDER, ladderAt } from './ladder.js'
 import { TICK_RATE } from './moves.js'
+import { BACK, DIVISIONS, FORM_KEYS, LIFE, MASTERY, PASSES, PRESTIGE, PRESTIGE_GIFT, TITLES, WEEK_GOALS, divisionOf, improve, inFirstWeek, isBack, passOf, rankAfter, seasonOf } from './progress.js'
 
 const DAY = 86_400_000
 export const utcDay = (now) => Math.floor(now / DAY)
@@ -29,6 +30,11 @@ export const ITEMS = [
   I('gloves', 'gl-ember', 'Ember', 'epic', 4200, { gloves: '#ff5a14', glow: true }),
   I('gloves', 'gl-gold', 'Solid Gold', 'legendary', 12000, { gloves: '#ffc93c' }),
   I('gloves', 'gl-neon', 'Neon Gloves', 'legendary', 0, { gloves: '#39ff9c', glow: true, video: true }),
+  I('gloves', 'gl-s1', 'Frostbite Gloves', 'epic', 0, { gloves: '#8fe3ff', glow: true, prize: 'SEASON PASS' }),
+  I('gloves', 'gl-s2', 'Wildfire Gloves', 'epic', 0, { gloves: '#ff7a2a', glow: true, prize: 'SEASON PASS' }),
+  I('gloves', 'gl-s3', 'Night Shift Gloves', 'epic', 0, { gloves: '#6a5cff', glow: true, prize: 'SEASON PASS' }),
+  I('gloves', 'gl-viper', 'Viper Gloves', 'legendary', 0, { gloves: '#5fe03c', prize: 'MASTERY' }),
+  I('gloves', 'gl-thunder', 'Thunder Gloves', 'legendary', 0, { gloves: '#ffe23c', glow: true, prize: 'MASTERY' }),
   I('gloves', 'gl-rookie', 'Rookie Cup Gloves', 'rare', 0, { gloves: '#1fc7b6', prize: 'ROOKIE CUP' }),
   I('shorts', 'sh-red', 'Corner Red', 'common', 0, { shorts: '#b30f16', trim: '#f2c14e' }),
   I('shorts', 'sh-navy', 'Navy', 'common', 400, { shorts: '#1b2f66', trim: '#dfe7ff' }),
@@ -39,12 +45,19 @@ export const ITEMS = [
   I('shorts', 'sh-carbon', 'Carbon', 'epic', 3900, { shorts: '#23262e', trim: '#ff3a30' }),
   I('shorts', 'sh-royal', 'Royal', 'epic', 4600, { shorts: '#0e2f8f', trim: '#ffd45a' }),
   I('shorts', 'sh-champ', 'Golden Champion Shorts', 'legendary', 0, { shorts: '#ffc53a', trim: '#ffffff', metal: true, video: true }),
+  I('shorts', 'sh-s1', 'Frostbite Shorts', 'legendary', 0, { shorts: '#dff6ff', trim: '#2f9fe0', prize: 'SEASON PASS' }),
+  I('shorts', 'sh-s2', 'Wildfire Shorts', 'legendary', 0, { shorts: '#7a1408', trim: '#ffb52e', prize: 'SEASON PASS' }),
+  I('shorts', 'sh-s3', 'Night Shift Shorts', 'legendary', 0, { shorts: '#14122e', trim: '#8f7bff', prize: 'SEASON PASS' }),
+  I('shorts', 'sh-ghost', 'Ghost Shorts', 'legendary', 0, { shorts: '#e8ecf5', trim: '#a9b4c9', prize: 'MASTERY' }),
+  I('shorts', 'sh-forge', 'Forge Shorts', 'legendary', 0, { shorts: '#2a2320', trim: '#ff5a14', metal: true, prize: 'MASTERY' }),
   I('shorts', 'sh-rookie', 'Rookie Cup Shorts', 'epic', 0, { shorts: '#0d6f78', trim: '#ffd45a', prize: 'ROOKIE CUP' }),
   I('wraps', 'wr-white', 'Clean White', 'common', 0, { wraps: '#f4f4f0' }),
   I('wraps', 'wr-black', 'Black Tape', 'common', 250, { wraps: '#1a1b20' }),
   I('wraps', 'wr-pink', 'Bubblegum', 'common', 250, { wraps: '#ff8ac0' }),
   I('wraps', 'wr-mint', 'Mint', 'rare', 800, { wraps: '#8df0c8' }),
   I('wraps', 'wr-gold', 'Gold Leaf', 'epic', 2400, { wraps: '#e9bd4e' }),
+  I('wraps', 'wr-iron', 'Iron Wraps', 'legendary', 0, { wraps: '#8b95a8', prize: 'MASTERY' }),
+  I('wraps', 'wr-crown', 'Crown Wraps', 'legendary', 0, { wraps: '#ffd45a', prize: 'MASTERY' }),
   I('walkout', 'wo-none', 'Just Walk', 'common', 0, {}),
   I('walkout', 'wo-sparks', 'Spark Lane', 'common', 700, { fx: 'sparks', color: '#ffc46a' }),
   I('walkout', 'wo-smoke', 'Low Smoke', 'rare', 1600, { fx: 'smoke', color: '#cfd6e6' }),
@@ -104,10 +117,7 @@ export const levelReward = (level) => ({ cash: 100 + level * 15, crates: 1 })
 
 // --- Fight pass, daily reward, challenges, spin, crates -----------------------------------------
 export const PASS_STEP = 220 // XP per tier
-export const PASS = [
-  { cash: 150 }, { crates: 1 }, { cash: 250 }, { item: 'wr-mint' }, { cash: 300 }, { crates: 1 }, { cash: 350 }, { item: 'gl-ice' }, { crates: 2 }, { cash: 500 },
-  { item: 'wo-smoke' }, { cash: 600 }, { crates: 2 }, { item: 'sh-violet' }, { cash: 800 }, { crates: 2 }, { item: 'po-flex' }, { cash: 1000 }, { crates: 3 }, { item: 'gl-ember' },
-]
+export const PASS = PASSES[0] // every season's pass has as many steps: passOf(season)
 export const passTier = (p) => Math.min(PASS.length, Math.floor(p.passXp / PASS_STEP))
 export const DAILY = [{ cash: 100 }, { cash: 150 }, { crates: 1 }, { cash: 250 }, { cash: 350 }, { crates: 1, cash: 200 }, { cash: 1000, crates: 1 }]
 export const SPIN = { every: 15 * 60 * 1000, cap: 5, wedges: [
@@ -134,6 +144,10 @@ export const challengesOf = (day) => [0, 1, 2].map((i) => CHALLENGES[(day * 3 + 
 export const CUP = [{ cash: 150 }, { crates: 1 }, { item: 'gl-rookie' }, { cash: 300 }, { cash: 500, item: 'sh-rookie' }]
 // Once: the first win against another player in a quick match.
 export const FIRST_WIN = { cash: 500, crates: 1 }
+// After two losses in a row the next finished fight pays extra; beating somebody clearly better does too.
+export const COMEBACK = 60
+export const UNDERDOG = 80
+export const FRESH_FIGHTS = 3 // a day, with double XP
 export const CRATE_PRICE = 650
 export const refundOf = (it) => Math.max(60, Math.round((it.price || 3000) * 0.35))
 // Watching videos (Bloxity): progress is counted by the server only.
@@ -145,7 +159,7 @@ export const VIDEO_ITEMS = [
 ]
 
 // --- Profile --------------------------------------------------------------------------------
-const NUMBERS = ['cash', 'xp', 'passXp', 'wins', 'losses', 'draws', 'knockouts', 'streak', 'bestStreak', 'onlineWins', 'onlineKos', 'onlineStreak', 'fights', 'crates', 'step', 'fastestKo', 'spinAt', 'dailyDay', 'dailyLast', 'challengeDay', 'boostUntil', 'rev']
+const NUMBERS = ['lossRun', 'xpDay', 'xpFights', 'days', 'fightDay', 'backDay', 'backFights', 'season', 'rp', 'peak', 'seasonFights', 'prestige', 'cash', 'xp', 'passXp', 'wins', 'losses', 'draws', 'knockouts', 'streak', 'bestStreak', 'onlineWins', 'onlineKos', 'onlineStreak', 'fights', 'crates', 'step', 'fastestKo', 'spinAt', 'dailyDay', 'dailyLast', 'challengeDay', 'boostUntil', 'rev']
 
 // A clean profile from a saved document (or null for a new player). Everything is bounded.
 export function readProfile(doc, now) {
@@ -174,6 +188,21 @@ export function readProfile(doc, now) {
   p.challenge = {}
   for (const c of CHALLENGES) if (Number.isFinite(doc?.challenge?.[c.id])) p.challenge[c.id] = clampInt(doc.challenge[c.id], 1e6)
   p.challengeClaimed = ids(doc?.challengeClaimed)
+  p.born = doc ? clampInt(doc.born ?? 0, CAP) : utcDay(now) // first day, for the first-week goals
+  p.rp = Math.min(p.rp, 3000)
+  p.peak = Math.min(p.peak, DIVISIONS.length - 1)
+  p.prestige = Math.min(p.prestige, PRESTIGE.length)
+  const amounts = (v, keys, max) => Object.fromEntries(keys.map((k) => [k, Number.isFinite(v?.[k]) ? Math.min(max, Math.max(0, v[k])) : 0]))
+  p.life = amounts(doc?.life, LIFE, CAP)
+  p.form = amounts(doc?.form, FORM_KEYS, 1e6)
+  p.weekClaimed = ids(doc?.weekClaimed)
+  p.backClaimed = ids(doc?.backClaimed)
+  p.masteryClaimed = ids(doc?.masteryClaimed)
+  const placed = (v) => Array.isArray(v) && Number.isInteger(v[0]) && v[0] > 0 && !!DIVISIONS[v[1]]
+  p.badges = (Array.isArray(doc?.badges) ? doc.badges : []).filter(placed).slice(-20).map((v) => [v[0], v[1]]) // [season, best division]
+  p.prize = placed(doc?.prize) ? [doc.prize[0], doc.prize[1]] : null // of the last season, not taken yet
+  p.title = TITLES.some((t) => t.id === doc?.title && t.have(p)) ? doc.title : ''
+  p.hideKeys = doc?.hideKeys === true // the list of keys beside a fight is folded away
   p.ribbons = ids(doc?.ribbons).slice(0, 50)
   p.videos = {}
   for (const v of VIDEO_ITEMS) p.videos[v.id] = clampInt(doc?.videos?.[v.id] ?? 0, 20)
@@ -184,6 +213,16 @@ export function readProfile(doc, now) {
 // Time passing: a new day unlocks the next daily reward and new challenges; spins trickle in.
 export function refresh(p, now) {
   const day = utcDay(now)
+  if (p.dailyLast && day - p.dailyLast >= BACK.away) {
+    p.backDay = day
+    p.backFights = 0
+    p.backClaimed = []
+  }
+  if (p.xpDay !== day) {
+    p.xpDay = day
+    p.xpFights = 0
+  }
+  newSeason(p, now)
   if (p.dailyLast < day) {
     if (p.dailyDay === 0 || p.dailyClaimed.length >= DAILY.length) {
       p.dailyDay = 1
@@ -202,6 +241,23 @@ export function refresh(p, now) {
   }
   if (p.spins >= SPIN.cap) p.spinAt = now + SPIN.every
   return p
+}
+
+// Six weeks are over: what was earned is handed out, the pass starts again, the rank drops halfway.
+function newSeason(p, now) {
+  const season = seasonOf(now)
+  if (p.season && p.season < season) {
+    for (let i = 0; i < passTier(p); i++) if (!p.passClaimed.includes(i)) give(p, passOf(p.season)[i], now)
+    if (p.prize) give(p, DIVISIONS[p.prize[1]].prize, now)
+    p.prize = p.seasonFights ? [p.season, p.peak] : null
+    if (p.prize) p.badges = [...p.badges, p.prize].slice(-20)
+    p.passXp = 0
+    p.passClaimed = []
+    p.rp = Math.floor(p.rp / 2)
+    p.peak = divisionOf(p.rp)
+    p.seasonFights = 0
+  }
+  p.season = Math.max(p.season, season)
 }
 
 // Gives { cash, crates, item, boost } and returns what the player really got (duplicates pay Cash).
@@ -272,7 +328,7 @@ const ACTIONS = {
   claimPass(p, { tier }, now) {
     if (!Number.isInteger(tier) || tier < 0 || tier >= passTier(p) || p.passClaimed.includes(tier)) return no('locked')
     p.passClaimed.push(tier)
-    return { ok: true, tier, got: give(p, PASS[tier], now) }
+    return { ok: true, tier, got: give(p, passOf(p.season)[tier], now) }
   },
   claimDaily(p, { day }, now) {
     if (!Number.isInteger(day) || day < 0 || day >= p.dailyDay || p.dailyClaimed.includes(day)) return no('locked')
@@ -284,6 +340,47 @@ const ACTIONS = {
     if (!c || (p.challenge[id] ?? 0) < c.goal || p.challengeClaimed.includes(id)) return no('locked')
     p.challengeClaimed.push(id)
     return { ok: true, id, got: give(p, { cash: c.cash }, now) }
+  },
+  claimWeek(p, { id }, now) {
+    const g = WEEK_GOALS.find((x) => x.id === id)
+    if (!g || !inFirstWeek(p, utcDay(now)) || g.have(p) < g.goal || p.weekClaimed.includes(id)) return no('locked')
+    p.weekClaimed.push(id)
+    return { ok: true, got: give(p, g.give, now) }
+  },
+  claimBack(p, { id }, now) {
+    const ready = id === 'gift' || (id === 'mission' && p.backFights >= BACK.fights)
+    if (!ready || !isBack(p, utcDay(now)) || p.backClaimed.includes(id)) return no('locked')
+    p.backClaimed.push(id)
+    return { ok: true, got: give(p, BACK[id], now) }
+  },
+  claimSeason(p, _a, now) {
+    if (!p.prize) return no('locked')
+    const [season, division] = p.prize
+    p.prize = null
+    return { ok: true, season, division, got: give(p, DIVISIONS[division].prize, now) }
+  },
+  claimMastery(p, { id, tier }, now) {
+    const m = MASTERY.find((x) => x.id === id)
+    const key = `${id}:${tier}`
+    if (!m || ![0, 1, 2].includes(tier) || m.have(p) < m.goals[tier] || p.masteryClaimed.includes(key)) return no('locked')
+    p.masteryClaimed.push(key)
+    return { ok: true, got: give(p, m.gives[tier], now) }
+  },
+  setTitle(p, { id }) {
+    if (id !== '' && !TITLES.some((t) => t.id === id && t.have(p))) return no('locked')
+    p.title = id
+    return { ok: true }
+  },
+  hideKeys(p, { on }) {
+    if (typeof on !== 'boolean') return no('unknown')
+    p.hideKeys = on
+    return { ok: true }
+  },
+  prestige(p, _a, now) {
+    if (p.step < LADDER.length || p.prestige >= PRESTIGE.length) return no('locked')
+    p.prestige++
+    p.step = 0
+    return { ok: true, prestige: p.prestige, got: give(p, PRESTIGE_GIFT, now) }
   },
   claimFirstWin(p, _a, now) {
     if (p.firstWin || p.onlineWins < 1) return no('locked')
@@ -308,8 +405,10 @@ export function act(p, action, now, rand = Math.random) {
 // --- After a fight ----------------------------------------------------------------------------
 // f: the fight state (sim.js); me: this player's corner; mode: 'career' | 'quick' | 'online'.
 // mult: live event multipliers { cash, xp }. share: part of the pay that is given (less for fighting
-// the same person again and again). cup: counts for the Rookie Cup. Returns everything the results screen shows.
-export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult = {}, share = 1, cup = false }) {
+// the same person again and again). cup: counts for the Rookie Cup.
+// rank: { target } for a rated fight. underdog: the other one was clearly stronger. bounty: Cash for
+// ending the gym champion's streak. Returns everything the results screen shows.
+export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult = {}, share = 1, cup = false, rank = null, underdog = false, bounty = 0 }) {
   refresh(p, now)
   const r = f.result
   const s = f.f[me].s
@@ -347,12 +446,20 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
     add('Counters', Math.min(12, s.counters) * 5)
     if (won && p.streak > 1) add(`${p.streak} win streak`, Math.min(6, p.streak - 1) * 20)
   }
+  const comeback = !quit && p.lossRun >= 2
+  if (comeback) p.lossRun = 0
+  if (!won && !draw && !quit) p.lossRun++
+  else if (won) p.lossRun = 0
   const base = lines.reduce((n, l) => n + l.cash, 0) / share // the bonuses below are cut like the rest
   const eventCash = Math.max(1, mult.cash ?? 1)
   if (eventCash > 1) add('Event bonus', base * (eventCash - 1))
   if (p.boostUntil > now) add('2x Cash', base)
+  if (comeback) add('Comeback purse', COMEBACK)
+  if (won && underdog) add('Underdog win', UNDERDOG)
+  if (won) add('Champion’s bounty', bounty)
   const cash = lines.reduce((n, l) => n + l.cash, 0)
-  const xp = quit ? 0 : Math.round(((won ? 80 : draw ? 55 : 40) + (ko ? 20 : 0) + Math.min(25, s.landed * 0.5 + s.perfect * 2)) * Math.max(1, mult.xp ?? 1) * share)
+  const fresh = !quit && p.xpFights < FRESH_FIGHTS // the first fights of the day
+  const xp = quit ? 0 : (fresh ? 2 : 1) * Math.round(((won ? 80 : draw ? 55 : 40) + (ko ? 20 : 0) + Math.min(25, s.landed * 0.5 + s.perfect * 2)) * Math.max(1, mult.xp ?? 1) * share)
 
   const before = levelOf(p.xp)
   p.cash = Math.min(CAP, p.cash + cash)
@@ -364,6 +471,23 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
     const reward = levelReward(l)
     give(p, reward, now)
     levels.push({ level: l, ...reward })
+  }
+  let better = ''
+  if (!quit) {
+    p.xpFights++
+    p.seasonFights += rank ? 1 : 0
+    if (p.fightDay !== p.xpDay) p.days++
+    p.fightDay = p.xpDay
+    if (isBack(p, p.xpDay)) p.backFights++
+    for (const k of LIFE) p.life[k] += s[k] ?? 0
+    better = improve(p.form, s)
+  }
+  let ranked = null
+  if (rank) {
+    const from = p.rp
+    p.rp = rankAfter(p.rp, rank.target, won ? 1 : draw ? 0.5 : 0, quit)
+    p.peak = Math.max(p.peak, divisionOf(p.rp))
+    ranked = { from, to: p.rp, up: divisionOf(p.rp) > divisionOf(from) }
   }
   // Career ladder: only beating the next fighter in line moves you up.
   let advanced = false
@@ -386,7 +510,7 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
   }
   const today = { landed: s.landed, wins: won ? 1 : 0, kos: ko ? 1 : 0, perfect: s.perfect, counters: s.counters, body: s.zones[1], legs: s.zones[2], fights: quit ? 0 : 1, combo4: s.best >= 4 ? 1 : 0, slips: s.slips ?? 0, heavies: s.heavies ?? 0, walls: s.walls ?? 0, rages: s.rages ?? 0 }
   for (const c of challengesOf(p.challengeDay)) p.challenge[c.id] = Math.min(c.goal, (p.challenge[c.id] ?? 0) + today[c.stat])
-  return { won, draw, ko, method: r.method, share, cash, xp, lines, before, after, levels, advanced, belt, cup: cupStep, seconds: Math.round(r.total / TICK_RATE) }
+  return { won, draw, ko, method: r.method, share, cash, xp, lines, before, after, levels, advanced, belt, cup: cupStep, better, rank: ranked, doubleXp: fresh ? { left: FRESH_FIGHTS - p.xpFights } : null, seconds: Math.round(r.total / TICK_RATE) }
 }
 
 // Ribbons earned by a finished online fight or career moment (server side).

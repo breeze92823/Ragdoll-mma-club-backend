@@ -70,7 +70,7 @@ export const fakeLogin = () =>
   __setVerifierForTest(async (t) => (t.startsWith("account-") ? { userId: t.slice(8).split("+")[0], name: `Name ${t.slice(8)}`, pfp: "https://static.bloxity.io/p.png", outfit: "", carriedFrom: t.includes("+") ? [t.split("+")[1]] : [] } : null));
 
 export interface Player { room: any; id: string; got: Record<string, any[]>; last: (k: string) => any }
-const TYPES = ["hello", "profile", "leaderboard", "matched", "snap", "over", "reward", "challenge", "declined", "rematch", "away", "offerBot", "cup", "skipped", "wantsSkip", "free", "knobs", "trouble", "replaced"];
+const TYPES = ["hello", "profile", "leaderboard", "matched", "snap", "over", "reward", "challenge", "declined", "rematch", "away", "offerBot", "cup", "dethroned", "skipped", "wantsSkip", "free", "knobs", "trouble", "replaced"];
 export async function join(srv: ColyseusTestServer<typeof appConfig>, room: any, options: any = {}): Promise<Player> {
   const c: any = await srv.connectTo(room, options);
   const got: Record<string, any[]> = Object.fromEntries(TYPES.map((t): [string, any[]] => [t, []]));

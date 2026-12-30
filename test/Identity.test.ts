@@ -42,6 +42,18 @@ describe("identity and saves", () => {
     assert.ok((await g.room.request("act", { type: "claimDaily", day: 0 })).ok);
     assert.strictEqual(db.docs.size, 1);
   });
+  it("remembers with the account that the list of keys is hidden", async () => {
+    const db = fakePlayers([{ _id: "u1", cash: 500, rev: 1 }]);
+    const room = await gym(srv);
+    const a = await join(srv, room, { token: "account-u1" });
+    assert.strictEqual(room.seats.get(a.id)!.profile.hideKeys, false);
+    assert.ok((await a.room.request("act", { type: "hideKeys", on: true })).ok);
+    assert.strictEqual(db.docs.get("u1").hideKeys, true);
+    await a.room.leave();
+    const later = await gym(srv); // the empty room has closed
+    const again = await join(srv, later, { token: "account-u1" });
+    assert.strictEqual(later.seats.get(again.id)!.profile.hideKeys, true);
+  });
   it("takes the newer copy when another server saved the account meanwhile", async () => {
     const db = fakePlayers([{ _id: "u1", cash: 500, rev: 1 }]);
     const room = await gym(srv);

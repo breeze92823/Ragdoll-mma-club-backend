@@ -1,3 +1,5 @@
+import { seasonOf } from "./shared/progress.js";
+
 // How good a player is, and how sure we are of it (Glicko-2, one fight at a time), plus the little
 // history that matchmaking needs. Lives in the save as `mm` and is never sent to a client.
 export interface Matching {
@@ -51,11 +53,13 @@ export function readMatching(doc: any): Matching {
 }
 
 // Skill right now. Before the first rated fight the career says a little about it; time away makes
-// it less certain.
+// it less certain, and every new season pulls everybody a quarter of the way back to the middle.
 export function skillOf(mm: Matching, careerStep: number, now: number): { r: number; rd: number } {
   if (!mm.n) return { r: 1300 + 20 * Math.min(20, careerStep), rd: START_RD };
   const days = Math.max(0, now - mm.at) / DAY;
-  return { r: mm.r, rd: Math.min(START_RD, Math.sqrt(mm.rd ** 2 + RUST ** 2 * days)) };
+  const seasons = seasonOf(now) - seasonOf(mm.at);
+  const rd = Math.min(START_RD, Math.sqrt(mm.rd ** 2 + RUST ** 2 * days));
+  return seasons > 0 ? { r: 1300 + (mm.r - 1300) * 0.75 ** seasons, rd: Math.max(rd, 110) } : { r: mm.r, rd };
 }
 
 // Glickman's Glicko-2 for a single game. score: 1 win, 0.5 draw, 0 loss.
@@ -96,6 +100,11 @@ export function glicko(me: { r: number; rd: number; vol: number }, foe: { r: num
   };
 }
 
+// Where a skill belongs on the visible ladder (rank points, shared/progress.js), and who is clearly
+// the stronger one.
+export const rankTarget = (r: number) => Math.max(0, (r - 1100) * 1.6);
+export const UNDERDOG_GAP = 150;
+
 const dayOf = (now: number) => Math.floor(now / DAY);
 export const metToday = (mm: Matching, who: string, now: number) => (mm.met.day === dayOf(now) ? (mm.met.list.find((x) => x[0] === who)?.[1] ?? 0) : 0);
 // Fighting the same person over and over pays less and less.
@@ -116,7 +125,7 @@ export function record(mm: Matching, o: Outcome): boolean {
   Object.assign(mm, glicko({ ...me, vol: mm.vol }, o.foe, o.score));
   mm.n++;
   mm.at = o.now;
-  mm.hard = o.foe.r - me.r >= 150;
+  mm.hard = o.foe.r - me.r >= UNDERDOG_GAP;
   // Giving up never buys an easier opponent.
   if (o.score === 1) mm.run = Math.max(0, mm.run) + 1;
   else mm.run = o.score === 0 && !o.quit ? Math.min(0, mm.run) - 1 : 0;

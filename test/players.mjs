@@ -17,7 +17,7 @@ async function player(i) {
   let fight = null;
   let n = 0;
   const bot = createBot({ style: ["pressure", "counter", "kicker", "defender"][i % 4], level, seed: i + 5 });
-  for (const t of ["hello", "profile", "leaderboard", "reward", "away", "offerBot", "cup", "skipped", "declined", "free", "knobs", "trouble", "replaced"]) room.onMessage(t, () => {});
+  for (const t of ["hello", "profile", "leaderboard", "reward", "away", "offerBot", "cup", "dethroned", "skipped", "declined", "free", "knobs", "trouble", "replaced"]) room.onMessage(t, () => {});
   room.onMessage("wantsSkip", () => send("skip"));
   room.onMessage("rematch", () => setTimeout(() => room.send("rematch"), 1500));
   room.onMessage("challenge", (m) => setTimeout(() => room.send("answer", { from: m.from, yes: true }), 800));

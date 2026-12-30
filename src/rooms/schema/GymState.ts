@@ -9,6 +9,8 @@ export const PlayerState = schema(
     level: t.uint16().default(1),
     wins: t.uint32().default(0),
     losses: t.uint32().default(0),
+    rank: t.uint16().default(0), // rank points this season + 1, 0 = not placed yet
+    title: t.string().default(""), // worn title, shared/progress.js
     outfit: t.string().default(""), // Bloxity outfit key, "" = none
     avatar: t.string().default(""), // Bloxity look JSON, "" = default (fallback for the outfit)
     gear: t.string().default(""), // equipped gear ids, comma separated in slot order
@@ -43,6 +45,8 @@ export const GymState = schema(
   {
     players: t.map(PlayerState), // keyed by sessionId
     fights: t.map(FightInfo), // keyed by fight id
+    champion: t.string().default(""), // session id of the best running online streak here, "" = none
+    champStreak: t.uint16().default(0),
   },
   "GymState",
 );

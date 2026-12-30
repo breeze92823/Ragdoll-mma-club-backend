@@ -5,7 +5,7 @@ import { cleanInput, createFight, step } from './sim.js'
 import { createBot, think } from './bot.js'
 import { LADDER, ladderAt } from './ladder.js'
 
-// level: only for sparring, where the server picks how good the bot is.
+// level: instead of the fighter's own, for sparring, the cup and prestige.
 export const botFor = (stepIndex, seed, level) => {
   const foe = ladderAt(stepIndex)
   return { style: foe.style, level: level ?? foe.level, seed: (seed * 31 + 7) | 0 }

@@ -4,6 +4,7 @@ import * as sim from "./shared/sim.js";
 import * as replay from "./shared/replay.js";
 import * as pack from "./shared/pack.js";
 import { readMatching, type Matching } from "./rating.js";
+import * as progress from "./shared/progress.js";
 import { SHARED_VERSION } from "./shared/version.js";
 
 export interface Profile {
@@ -20,10 +21,11 @@ export interface Settled { won: boolean; draw: boolean; ko: boolean; cash: numbe
 export const readProfile = (doc: any, now: number): Profile => ({ ...(economy.readProfile as any)(doc, now), mm: readMatching(doc?.mm) });
 export const act = economy.act as unknown as (p: Profile, action: unknown, now: number, rand?: () => number) => { ok: boolean; reason?: string; [k: string]: any };
 export const give = economy.give as unknown as (p: Profile, r: unknown, now: number) => any;
-export const settleFight = economy.settleFight as unknown as (p: Profile, s: FightState, me: number, o: { mode: string; foeStep?: number; now: number; mult?: { cash?: number; xp?: number }; share?: number; cup?: boolean }) => Settled;
+export const settleFight = economy.settleFight as unknown as (p: Profile, s: FightState, me: number, o: { mode: string; foeStep?: number; now: number; mult?: { cash?: number; xp?: number }; share?: number; cup?: boolean; rank?: { target: number } | null; underdog?: boolean; bounty?: number }) => Settled;
 export const ribbonsFor = economy.ribbonsFor as unknown as (p: Profile, s: FightState, me: number, r: Settled) => string[];
 export const modsFor = economy.modsFor as unknown as (up: Record<string, number>, online?: boolean) => Record<string, number>;
 export const levelOf = economy.levelOf as (xp: number) => { level: number };
+export const careerLevel = progress.careerLevel as (step: number, prestige: number) => number | undefined;
 export const CUP_FIGHTS = economy.CUP.length;
 export const RIBBONS = economy.RIBBONS;
 export const VIDEO_ITEMS = economy.VIDEO_ITEMS as { id: string; name: string; description: string; videos: number; kind: string; best: boolean; give: any }[];
