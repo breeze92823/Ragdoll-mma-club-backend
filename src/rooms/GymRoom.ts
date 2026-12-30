@@ -3,7 +3,7 @@ import { Room, type Client } from "colyseus";
 import * as bloxity from "../bloxity.js";
 import { BOUNTY, CHALLENGE_SECONDS, CHAMPION_STREAK, CUP_SEARCH_SECONDS, EMOTE_MAX_LEN, LEADERBOARD_EVERY_MS, NEW_PLAYER_FIGHTS, OUTFIT_MAX_LEN, QUEUE_BOT_SECONDS, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, TICK_MS } from "../constants.js";
 import { cupFoe } from "../cup.js";
-import { CUP_FIGHTS, SHARED_VERSION, act, careerLevel, give, levelOf, modsFor, readProfile, replayFight, ribbonsFor, settleFight, sparFoe, type FightState, type Profile, type Settled } from "../economy.js";
+import { CUP_FIGHTS, SHARED_VERSION, act, careerLevel, give, inCup, levelOf, modsFor, readProfile, replayFight, ribbonsFor, settleFight, sparFoe, type FightState, type Profile, type Settled } from "../economy.js";
 import { cleanName, cleanPfp, verifyToken, type Account } from "../identity.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
 import { LiveFight } from "../liveFight.js";
@@ -90,7 +90,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     botStart: (client: Client, m: { step?: unknown; spar?: unknown; cup?: unknown }) => {
       const s = this.seats.get(client.sessionId);
       const cup = m?.cup === true;
-      if (cup && (!s?.loaded || s.fight || s.profile.cup >= CUP_FIGHTS)) return { ok: false };
+      if (cup && (!s?.loaded || s.fight || !inCup(s.profile))) return { ok: false };
       const mode = cup ? "cup" : m?.spar === true ? "spar" : "career";
       let level = !s?.loaded || mode === "career" ? undefined : cup ? s.profile.mm.cup : sparLevel(this.skill(s).r, s.profile.mm.spar);
       // In the cup the career fighter only lends the style.
@@ -323,7 +323,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     const { profile: p } = s;
     if (!s.loaded || (p.cup >= CUP_FIGHTS && p.fights > NEW_PLAYER_FIGHTS)) return;
     const { at, doing } = s.dropped ?? { at: Date.now(), doing: this.doing(s) };
-    void logMatch({ at: new Date(at), kind: "leave", id: s.account?.userId ?? "", fights: p.fights, cup: p.cup, minutes: Math.round((at - s.joinedAt) / 6000) / 10, doing, lastWon: s.lastWon });
+    void logMatch({ at: new Date(at), kind: "leave", id: s.account?.userId ?? "", fights: p.fights, cup: p.cup, cupOff: p.cupOff, minutes: Math.round((at - s.joinedAt) / 6000) / 10, doing, lastWon: s.lastWon });
   }
   private forget(id: string) {
     this.seats.delete(id);
@@ -565,7 +565,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     const intro = this.introduce(f);
     const versus = (s: Seat, o: Seat) => {
       const v = rival(s, o);
-      const cup = this.bouts.get(id)!.rated && s.profile.cup < CUP_FIGHTS ? { cup: { fight: s.profile.cup + 1, of: CUP_FIGHTS } } : {};
+      const cup = this.bouts.get(id)!.rated && inCup(s.profile) ? { cup: { fight: s.profile.cup + 1, of: CUP_FIGHTS } } : {};
       // Both see that a streak is on the line.
       const crowned = [a, b].findIndex((x) => x.client.sessionId === this.state.champion);
       const champ = this.bouts.get(id)!.rated && crowned >= 0 ? { champion: { corner: crowned, streak: this.state.champStreak, bounty: this.bounty() } } : {};
@@ -616,7 +616,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     for (const [from, c] of this.challenges) if (c.until < now) this.challenges.delete(from);
     this.pair(); // real players first
     for (const s of this.seats.values()) {
-      if (s.queuedAt && !s.offered && s.loaded && !s.fight && !s.bot && s.profile.cup < CUP_FIGHTS && now - s.queuedAt >= CUP_SEARCH_SECONDS * 1000) {
+      if (s.queuedAt && !s.offered && s.loaded && !s.fight && !s.bot && inCup(s.profile) && now - s.queuedAt >= CUP_SEARCH_SECONDS * 1000) {
         s.offered = true;
         s.client.send("cup", {});
       }

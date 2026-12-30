@@ -205,6 +205,17 @@ describe("matchmaking in the gym", () => {
     const l = logs.find((x) => x.kind === "leave");
     assert.deepStrictEqual([l.id, l.fights, l.cup, l.doing, l.lastWon], ["r", 3, 3, "menu", true]);
   });
+  it("sends no cup opponent to somebody who skipped the cup, but the usual sparring offer", async () => {
+    const room = await gym(srv);
+    const a = await join(srv, room, {});
+    assert.ok((await a.room.request("act", { type: "skipCup", off: true })).ok);
+    assert.strictEqual((await a.room.request("botStart", { cup: true })).ok, false);
+    search(a);
+    await until(() => room.seats.get(a.id)!.queuedAt);
+    room.seats.get(a.id)!.queuedAt -= 9000;
+    await until(() => a.got.offerBot.length);
+    assert.strictEqual(a.got.cup.length, 0);
+  });
   it("prefers a real player to a cup opponent, and counts that fight for the cup", async () => {
     const db = fakePlayers();
     const room = await gym(srv);

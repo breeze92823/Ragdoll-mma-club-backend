@@ -26,6 +26,7 @@ export const ribbonsFor = economy.ribbonsFor as unknown as (p: Profile, s: Fight
 export const modsFor = economy.modsFor as unknown as (up: Record<string, number>, online?: boolean) => Record<string, number>;
 export const levelOf = economy.levelOf as (xp: number) => { level: number };
 export const careerLevel = progress.careerLevel as (step: number, prestige: number) => number | undefined;
+export const inCup = economy.inCup as unknown as (p: Profile) => boolean;
 export const CUP_FIGHTS = economy.CUP.length;
 export const RIBBONS = economy.RIBBONS;
 export const VIDEO_ITEMS = economy.VIDEO_ITEMS as { id: string; name: string; description: string; videos: number; kind: string; best: boolean; give: any }[];

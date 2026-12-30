@@ -142,6 +142,8 @@ export const challengesOf = (day) => [0, 1, 2].map((i) => CHALLENGES[(day * 3 + 
 // The Rookie Cup: a new player's first quick matches. Every finished fight moves it on and pays; the
 // final has to be won.
 export const CUP = [{ cash: 150 }, { crates: 1 }, { item: 'gl-rookie' }, { cash: 300 }, { cash: 500, item: 'sh-rookie' }]
+// Taking part right now: not finished, and not skipped (which can be undone at any time).
+export const inCup = (p) => p.cup < CUP.length && !p.cupOff
 // Once: the first win against another player in a quick match.
 export const FIRST_WIN = { cash: 500, crates: 1 }
 // After two losses in a row the next finished fight pays extra; beating somebody clearly better does too.
@@ -180,6 +182,7 @@ export function readProfile(doc, now) {
   // Saves from before the cup: whoever has fought a while is no rookie.
   p.cup = Number.isFinite(doc?.cup) ? clampInt(doc.cup, CUP.length) : p.fights >= CUP.length ? CUP.length : 0
   p.cupWon = doc?.cupWon === true
+  p.cupOff = doc?.cupOff === true
   p.firstWin = doc?.firstWin === true // its reward has been taken
   const nums = (v, max) => (Array.isArray(v) ? [...new Set(v.filter((n) => Number.isInteger(n) && n >= 0 && n < max))] : [])
   p.passClaimed = nums(doc?.passClaimed, PASS.length)
@@ -366,6 +369,11 @@ const ACTIONS = {
     p.masteryClaimed.push(key)
     return { ok: true, got: give(p, m.gives[tier], now) }
   },
+  skipCup(p, { off }) {
+    if (p.cup >= CUP.length) return no('locked')
+    p.cupOff = off === true
+    return { ok: true }
+  },
   setTitle(p, { id }) {
     if (id !== '' && !TITLES.some((t) => t.id === id && t.have(p))) return no('locked')
     p.title = id
@@ -498,7 +506,7 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
     advanced = true
   }
   let cupStep = null
-  if (cup && !quit && p.cup < CUP.length) {
+  if (cup && !quit && inCup(p)) {
     const fight = p.cup + 1
     const final = fight === CUP.length
     if (final && !won) cupStep = { fight, of: CUP.length, again: true }
