@@ -186,7 +186,9 @@ describe("the gym", () => {
     a.room.reconnection.minUptime = 0;
     a.room.connection.transport.ws?.terminate?.() ?? a.room.connection.close(4010);
     await until(() => b.got.away.some((m: any) => m.seconds > 0));
-    await until(() => a.got.matched.length === 2 || b.got.away.at(-1).seconds === 0, 9000);
+    // Two sockets, so either message can land first: wait for each one.
+    await until(() => a.got.matched.length === 2, 9000);
+    await until(() => b.got.away.at(-1).seconds === 0);
     assert.strictEqual(a.last("matched").late, true);
     const n = a.got.snap.length;
     await until(() => a.got.snap.length > n + 3);
