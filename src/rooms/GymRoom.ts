@@ -268,7 +268,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     s.account = account;
     // Only a verified account has an id; a guest's name is just a label.
     s.p.userId = account?.userId ?? "";
-    s.p.username = account?.name || cleanName(m?.username) || "Guest";
+    s.p.username = account?.name || cleanName(m?.username) || `Guest ${s.guestId.slice(6)}`;
     s.p.pfp = account?.pfp || cleanPfp(m?.pfp);
     s.p.outfit = account?.outfit || (typeof m?.outfit === "string" ? m.outfit.slice(0, OUTFIT_MAX_LEN) : "");
     if (account) this.evictOthers(s, account.userId);
