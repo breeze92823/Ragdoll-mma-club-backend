@@ -2,8 +2,9 @@ import { getMatches } from "./db.js";
 
 // One small record per online or sparring fight, to tune matchmaking with: rating gap, waiting
 // time, how close it was, and whether each player searched again or left right after. Kept 90 days
-// (index in db.ts). Never shown to players, never in the way: a failed write is only a log line.
-export interface MatchDoc { at: Date; kind: "quick" | "challenge" | "spar"; [field: string]: unknown }
+// (index in db.ts). "leave" says when a new player went away: after how many fights and minutes,
+// doing what, and whether they had just lost. Never shown to players, never in the way: a failed write is only a log line.
+export interface MatchDoc { at: Date; kind: "quick" | "challenge" | "spar" | "cup" | "leave"; [field: string]: unknown }
 export type Logged = Promise<unknown>; // the record's id, or null
 
 export async function logMatch(doc: MatchDoc): Logged {

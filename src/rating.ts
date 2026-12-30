@@ -8,6 +8,7 @@ export interface Matching {
   at: number; // last rated fight, epoch ms
   run: number; // rated fights won (+) or lost (-) in a row
   hard: boolean; // the last opponent was clearly stronger
+  cup: number; // how good the next Rookie Cup opponent is; below 0 is slower than any career fighter
   spar: number; // how much harder or easier than the rating says sparring bots should be
   recent: [string, number][]; // last opponents, newest first: [who, when]
   met: { day: number; list: [string, number][] }; // fights per opponent today
@@ -40,6 +41,7 @@ export function readMatching(doc: any): Matching {
     at: num(doc?.at, 0, 0, 1e14),
     run: Math.trunc(num(doc?.run, 0, -1e6, 1e6)),
     hard: doc?.hard === true,
+    cup: num(doc?.cup, -0.6, -1.2, 0.4),
     spar: num(doc?.spar, 0, -0.4, 0.4),
     recent: pairs(doc?.recent, 3),
     met: { day: num(doc?.met?.day, 0, 0, 1e9), list: pairs(doc?.met?.list, REMEMBERED) },
@@ -139,6 +141,12 @@ export function record(mm: Matching, o: Outcome): boolean {
 
 // Sparring: a bot about as good as the player, corrected by how the last ones went.
 export const sparLevel = (r: number, spar: number) => Math.round(Math.min(1, Math.max(0.05, (r - 1250) / 1000 + spar)) * 100) / 100;
+// Rookie Cup: up after a win, easier after a loss. Only between fights, and only how well the bot
+// fights, never its health or damage. Measured: pressing random buttons wins about nine in ten
+// against -0.6 and four in ten against 0, where a run of wins has its final.
+export function recordCup(mm: Matching, won: boolean, draw: boolean) {
+  if (!draw) mm.cup = Math.round(Math.min(0.4, Math.max(-1.2, mm.cup + (won ? 0.15 : -0.2))) * 100) / 100;
+}
 export function recordSpar(mm: Matching, won: boolean, draw: boolean) {
   if (!draw) mm.spar = Math.min(0.4, Math.max(-0.4, mm.spar + (won ? 0.04 : -0.06)));
 }

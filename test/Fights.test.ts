@@ -166,6 +166,7 @@ describe("the gym", () => {
     this.timeout(15000);
     const room = await gym(srv);
     const a = await join(srv, room, {});
+    room.seats.get(a.id)!.profile.cup = 5; // no rookie any more: those get a cup opponent instead
     a.room.send("queue", { on: true });
     await until(() => room.seats.get(a.id)!.queuedAt);
     room.seats.get(a.id)!.queuedAt -= 8000;

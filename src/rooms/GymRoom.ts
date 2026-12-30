@@ -1,8 +1,9 @@
 import { Room, type Client } from "colyseus";
 
 import * as bloxity from "../bloxity.js";
-import { CHALLENGE_SECONDS, EMOTE_MAX_LEN, LEADERBOARD_EVERY_MS, OUTFIT_MAX_LEN, QUEUE_BOT_SECONDS, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, TICK_MS } from "../constants.js";
-import { SHARED_VERSION, act, give, levelOf, modsFor, readProfile, replayFight, ribbonsFor, settleFight, sparFoe, type FightState, type Profile, type Settled } from "../economy.js";
+import { CHALLENGE_SECONDS, CUP_SEARCH_SECONDS, EMOTE_MAX_LEN, LEADERBOARD_EVERY_MS, NEW_PLAYER_FIGHTS, OUTFIT_MAX_LEN, QUEUE_BOT_SECONDS, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, TICK_MS } from "../constants.js";
+import { cupFoe } from "../cup.js";
+import { CUP_FIGHTS, SHARED_VERSION, act, give, levelOf, modsFor, readProfile, replayFight, ribbonsFor, settleFight, sparFoe, type FightState, type Profile, type Settled } from "../economy.js";
 import { cleanName, cleanPfp, verifyToken, type Account } from "../identity.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
 import { LiveFight } from "../liveFight.js";
@@ -10,7 +11,7 @@ import { choosePairs, type Returning, type Seeker } from "../matching.js";
 import { logAfter, logMatch, type Logged } from "../matchLog.js";
 import { applyAvatar, applyPose } from "../presence.js";
 import { loadProfile, saveProfile } from "../profiles.js";
-import { FULL_PAY_FIGHTS, metToday, payShare, record, recordSpar, rivalOf, skillOf, sparLevel } from "../rating.js";
+import { FULL_PAY_FIGHTS, metToday, payShare, record, recordCup, recordSpar, rivalOf, skillOf, sparLevel } from "../rating.js";
 import { RULES } from "../shared/moves.js";
 import { FightInfo, GymState, PlayerState } from "./schema/GymState.js";
 
@@ -31,8 +32,12 @@ interface Seat {
   held: boolean; // this search waited for a better opponent
   // The last online fight: who comes back soon, and what players do after a fight.
   last: null | { at: number; quick: boolean; corner: number; log: Logged };
-  // level: a sparring bot instead of a career one. waited: how long the search had run before it.
-  bot: null | { seed: number; level?: number; waited: number; foeStep: number; mods: Record<string, number>; startedAt: number; revives: number };
+  joinedAt: number;
+  dropped: null | { at: number; doing: string }; // the connection is gone, maybe for good
+  lastWon: boolean | null;
+  foes: string[]; // cup opponents met
+  // level: a sparring or cup bot instead of a career one. waited: how long the search had run before it.
+  bot: null | { seed: number; level?: number; waited: number; cup?: number; foeStep: number; mods: Record<string, number>; startedAt: number; revives: number };
   spareRevive: boolean;
   rewardable: null | { cash: number; at: number }; // last fight's Cash, for "double it" videos
   tokens: number; // request budget, refilled over time
@@ -80,16 +85,26 @@ export class GymRoom extends Room<{ state: GymState }> {
     act: (client: Client, action: unknown) => this.change(client, (p, now) => act(p, action, now)),
 
     // --- Bot fights: played on the client, checked here from the input log ---
-    // { step }: a career fighter. { spar: true }: a bot about as good as the player.
-    botStart: (client: Client, m: { step?: unknown; spar?: unknown }) => {
+    // { step }: a career fighter. { spar: true }: a bot about as good as the player. { cup: true }:
+    // the next Rookie Cup opponent.
+    botStart: (client: Client, m: { step?: unknown; spar?: unknown; cup?: unknown }) => {
       const s = this.seats.get(client.sessionId);
-      const level = s?.loaded && m?.spar === true ? sparLevel(this.skill(s).r, s.profile.mm.spar) : undefined;
-      const foeStep = level === undefined ? m?.step : sparFoe(level);
+      const cup = m?.cup === true;
+      if (cup && (!s?.loaded || s.fight || s.profile.cup >= CUP_FIGHTS)) return { ok: false };
+      const level = !s?.loaded ? undefined : cup ? s.profile.mm.cup : m?.spar === true ? sparLevel(this.skill(s).r, s.profile.mm.spar) : undefined;
+      // In the cup the career fighter only lends the style.
+      const foeStep = level === undefined ? m?.step : cup ? Math.floor(Math.random() * 20) : sparFoe(level);
       if (!s?.loaded || s.fight || !Number.isInteger(foeStep) || (foeStep as number) < 0 || (level === undefined && (foeStep as number) > s.profile.step)) return { ok: false };
       this.endBot(s);
+      if (cup) s.queuedAt = 0; // the cup fight is the match that was searched
       this.unqueueFor(s, "bot");
-      s.bot = { seed: (Math.random() * 2 ** 31) | 0, foeStep: foeStep as number, level, waited: s.queuedAt ? Date.now() - s.queuedAt : 0, mods: modsFor(s.profile.up), startedAt: Date.now(), revives: s.spareRevive ? 1 : 0 };
+      s.bot = { seed: (Math.random() * 2 ** 31) | 0, foeStep: foeStep as number, level, cup: cup ? s.profile.cup + 1 : undefined, waited: s.queuedAt ? Date.now() - s.queuedAt : 0, mods: modsFor(s.profile.up), startedAt: Date.now(), revives: s.spareRevive ? 1 : 0 };
       s.spareRevive = false;
+      if (cup) {
+        const foe = cupFoe([...s.foes, ...[...this.seats.values()].map((o) => o.p.username)]);
+        s.foes.push(foe.name);
+        return { ok: true, seed: s.bot.seed, mods: s.bot.mods, revives: s.bot.revives, step: foeStep, level, foe, fight: s.bot.cup, of: CUP_FIGHTS };
+      }
       return { ok: true, seed: s.bot.seed, mods: s.bot.mods, revives: s.bot.revives, ...(level !== undefined && { step: foeStep, level }) };
     },
     botEnd: async (client: Client, m: { log?: unknown }) => {
@@ -102,8 +117,9 @@ export class GymRoom extends Room<{ state: GymState }> {
       if (!state || Date.now() - b.startedAt < (state.tick / 30) * 1000 * 0.85) return { ok: false, reason: "invalid" };
       if (b.level === undefined) return this.settle(s, state, 0, "career", { foeStep: b.foeStep });
       const { winner, method } = state.result!;
-      void logMatch({ at: new Date(), kind: "spar", players: [{ id: s.account?.userId ?? "", r: Math.round(this.skill(s).r) }], level: b.level, winner, method, seconds: Math.round(state.tick / 30) });
-      return this.settle(s, state, 0, "quick", { book: (p) => recordSpar(p.mm, winner === 0, winner < 0) });
+      const log = logMatch({ at: new Date(), kind: b.cup ? "cup" : "spar", ...(b.cup && { fight: b.cup }), players: [{ id: s.account?.userId ?? "", r: Math.round(this.skill(s).r) }], level: b.level, winner, method, seconds: Math.round(state.tick / 30) });
+      s.last = { at: Date.now(), quick: false, corner: 0, log };
+      return this.settle(s, state, 0, "quick", { cup: !!b.cup, book: (p) => (b.cup ? recordCup : recordSpar)(p.mm, winner === 0, winner < 0) });
     },
     botQuit: (client: Client) => {
       const s = this.seats.get(client.sessionId);
@@ -228,7 +244,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     this.state.players.set(client.sessionId, p);
     const s: Seat = {
       client, p, account: null, guestId: `guest-${nextGuest++}`, profile: readProfile(null, Date.now()), loaded: false, job: Promise.resolve(), epoch: 0,
-      queuedAt: 0, offered: false, held: false, last: null, fight: null, watching: "", bot: null, spareRevive: false, rewardable: null, tokens: 30, tokensAt: Date.now(),
+      queuedAt: 0, offered: false, held: false, last: null, joinedAt: Date.now(), dropped: null, lastWon: null, foes: [], fight: null, watching: "", bot: null, spareRevive: false, rewardable: null, tokens: 30, tokensAt: Date.now(),
     };
     this.seats.set(client.sessionId, s);
     client.send("hello", { version: SHARED_VERSION, knobs: bloxity.live() });
@@ -239,6 +255,7 @@ export class GymRoom extends Room<{ state: GymState }> {
   async onDrop(client: Client) {
     const s = this.seats.get(client.sessionId);
     if (!s) return;
+    s.dropped = { at: Date.now(), doing: this.doing(s) };
     s.queuedAt = 0;
     if (s.last) s.last.quick = false; // not somebody to wait for
     if (s.p.busy === "queue") s.p.busy = "";
@@ -256,6 +273,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     const s = this.seats.get(client.sessionId);
     if (!s) return;
     s.client = client;
+    s.dropped = null;
     const f = s.fight;
     client.send("hello", { version: SHARED_VERSION, knobs: bloxity.live() });
     if (s.loaded) this.sendProfile(s);
@@ -269,6 +287,7 @@ export class GymRoom extends Room<{ state: GymState }> {
   onLeave(client: Client) {
     const s = this.seats.get(client.sessionId);
     if (!s) return;
+    this.logLeave(s);
     if (s.fight) {
       s.fight.quit(s.fight.corner(client.sessionId));
       this.finish(s.fight);
@@ -278,6 +297,16 @@ export class GymRoom extends Room<{ state: GymState }> {
   onDispose() {
     this.seats.clear();
     this.fights.clear();
+  }
+  private doing(s: Seat) {
+    return s.fight ? "fight" : s.bot ? (s.bot.cup ? "cup" : "bot") : s.queuedAt ? "search" : "menu";
+  }
+  // Where new players give up.
+  private logLeave(s: Seat) {
+    const { profile: p } = s;
+    if (!s.loaded || (p.cup >= CUP_FIGHTS && p.fights > NEW_PLAYER_FIGHTS)) return;
+    const { at, doing } = s.dropped ?? { at: Date.now(), doing: this.doing(s) };
+    void logMatch({ at: new Date(at), kind: "leave", id: s.account?.userId ?? "", fights: p.fights, cup: p.cup, minutes: Math.round((at - s.joinedAt) / 6000) / 10, doing, lastWon: s.lastWon });
   }
   private forget(id: string) {
     this.seats.delete(id);
@@ -408,11 +437,11 @@ export class GymRoom extends Room<{ state: GymState }> {
   }
 
   // Pays a finished fight.
-  private async settle(s: Seat, state: FightState, me: number, mode: "career" | "online" | "quick", { foeStep = -1, share = 1, book }: { foeStep?: number; share?: number; book?: (p: Profile) => void } = {}): Promise<unknown> {
+  private async settle(s: Seat, state: FightState, me: number, mode: "career" | "online" | "quick", { foeStep = -1, share = 1, cup = false, book }: { foeStep?: number; share?: number; cup?: boolean; book?: (p: Profile) => void } = {}): Promise<unknown> {
     let settled: Settled | null = null;
     let ribbons: string[] = [];
     const save = () => this.apply(s, (p, now) => {
-      settled = settleFight(p, state, me, { mode, foeStep, now, share, mult: bloxity.multipliers() });
+      settled = settleFight(p, state, me, { mode, foeStep, now, share, cup, mult: bloxity.multipliers() });
       book?.(p);
       ribbons = ribbonsFor(p, state, me, settled);
       p.ribbons.push(...ribbons);
@@ -422,6 +451,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     if (!res.ok && (res as { reason: string }).reason === "save") res = await save(); // once more on the fresh copy
     if (!res.ok || !settled) return res;
     const done = settled as Settled;
+    s.lastWon = done.won;
     s.rewardable = done.cash > 0 ? { cash: done.cash, at: Date.now() } : null;
     if (s.account) {
       if (ribbons.length) void bloxity.awardRibbons(s.account.userId, ribbons);
@@ -514,7 +544,8 @@ export class GymRoom extends Room<{ state: GymState }> {
     const intro = this.introduce(f);
     const versus = (s: Seat, o: Seat) => {
       const v = rival(s, o);
-      return v && { rival: { wins: v.wins, losses: v.losses } };
+      const cup = this.bouts.get(id)!.rated && s.profile.cup < CUP_FIGHTS ? { cup: { fight: s.profile.cup + 1, of: CUP_FIGHTS } } : {};
+      return { ...cup, ...(v && { rival: { wins: v.wins, losses: v.losses } }) };
     };
     a.client.send("matched", { ...intro, corner: 0, ...versus(a, b) });
     b.client.send("matched", { ...intro, corner: 1, ...versus(b, a) });
@@ -559,13 +590,17 @@ export class GymRoom extends Room<{ state: GymState }> {
       for (const c of [0, 1]) if (f.away[c]) this.seats.get(f.seats[1 - c])?.client.send("away", { seconds: f.secondsLeft(c, now) });
     }
     for (const [from, c] of this.challenges) if (c.until < now) this.challenges.delete(from);
+    this.pair(); // real players first
     for (const s of this.seats.values()) {
+      if (s.queuedAt && !s.offered && s.loaded && !s.fight && !s.bot && s.profile.cup < CUP_FIGHTS && now - s.queuedAt >= CUP_SEARCH_SECONDS * 1000) {
+        s.offered = true;
+        s.client.send("cup", {});
+      }
       if (s.queuedAt && !s.offered && !s.fight && !s.bot && now - s.queuedAt > QUEUE_BOT_SECONDS * 1000) {
         s.offered = true;
         s.client.send("offerBot", {});
       }
     }
-    this.pair();
   }
   private finish(f: LiveFight) {
     if (!this.fights.delete(f.id)) return;
@@ -593,6 +628,7 @@ export class GymRoom extends Room<{ state: GymState }> {
       const who = o ? this.who(o) : "";
       let rivals = false;
       void this.settle(s, f.state, me, bout.rated ? "online" : "quick", {
+        cup: bout.rated,
         share: payShare(metToday(s.profile.mm, who, now)),
         book: (p) => {
           if (who) rivals = record(p.mm, { who, foe: bout.skills[1 - me], score: winner === me ? 1 : winner < 0 ? 0.5 : 0, quit: method === "FORFEIT", close, rated: bout.rated, careerStep: p.step, now });

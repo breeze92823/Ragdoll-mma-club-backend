@@ -1,11 +1,12 @@
 import assert from "assert";
 import { __setMatchesForTest, __setPlayersForTest } from "../src/db.js";
 import { __setVerifierForTest } from "../src/identity.js";
+import { NAMES, cupFoe } from "../src/cup.js";
 import { choosePairs, costOf, gapAllowed, type Seeker } from "../src/matching.js";
 import { glicko, metToday, payShare, readMatching, record, rivalOf, skillOf, type Matching } from "../src/rating.js";
 import { createBot, think } from "../src/shared/bot.js";
 import { botFor } from "../src/shared/replay.js";
-import { createFight, pushLog, step } from "../src/shared/sim.js";
+import { createFight, packInput, pushLog, step } from "../src/shared/sim.js";
 import { fakeLogin, fakePlayers, gym, join, testServer, until, type Player } from "./helpers.js";
 
 const NOW = 1_800_000_000_000;
@@ -162,6 +163,64 @@ describe("matchmaking in the gym", () => {
     assert.deepStrictEqual([d.wins, d.onlineWins, d.onlineStreak, d.mm.n, d.mm.r], [4, 0, 0, 0, 1300]);
     assert.deepStrictEqual(a.got.reward.map((r: any) => r.res.lines[0].cash), [240, 240, 240, 120]);
     assert.ok(logs.length === 4 && logs.every((l) => l.kind === "challenge" && !l.rated));
+  });
+  it("sends a cup opponent to a searching rookie after 3 seconds, harder after a win and easier after a loss", async () => {
+    const db = fakePlayers();
+    const room = await gym(srv);
+    const a = await join(srv, room, { token: "account-r" });
+    const seat = room.seats.get(a.id)!;
+    const fight = async (winner: number) => {
+      search(a);
+      await until(() => seat.queuedAt);
+      seat.queuedAt -= 3000;
+      const n = a.got.cup.length;
+      await until(() => a.got.cup.length > n);
+      const setup = await a.room.request("botStart", { cup: true });
+      const s: any = createFight({ seed: setup.seed, modsA: setup.mods } as any);
+      const bot = createBot(botFor(setup.step, setup.seed, setup.level) as any);
+      const me = createBot({ style: "pressure", level: 1, seed: 4 });
+      const log: number[] = [];
+      while (s.phase !== "over") {
+        const input = winner === 0 ? think(me, s, 0) : packInput(0, 0);
+        pushLog(log, input);
+        step(s, input, think(bot, s, 1));
+      }
+      seat.bot!.startedAt -= 600_000;
+      const r = await a.room.request("botEnd", { log });
+      assert.strictEqual(s.result.winner, winner);
+      return { setup, r };
+    };
+    const one = await fight(0);
+    assert.ok(one.setup.fight === 1 && one.setup.level === -0.6 && one.setup.foe.name && one.setup.foe.look >= 0);
+    assert.deepStrictEqual([one.r.res.cup.fight, one.r.res.cup.got.cash], [1, 150]);
+    const two = await fight(1);
+    assert.strictEqual(two.setup.level, -0.45);
+    assert.notStrictEqual(two.setup.foe.name, one.setup.foe.name);
+    const three = await fight(0);
+    assert.strictEqual(three.setup.level, -0.65);
+    const d = db.docs.get("r");
+    assert.deepStrictEqual([d.cup, d.onlineWins, d.mm.n, d.owned.includes("gl-rookie")], [3, 0, 0, true], "never an online win or rating");
+    await a.room.leave();
+    await until(() => logs.some((l) => l.kind === "leave"));
+    const l = logs.find((x) => x.kind === "leave");
+    assert.deepStrictEqual([l.id, l.fights, l.cup, l.doing, l.lastWon], ["r", 3, 3, "menu", true]);
+  });
+  it("prefers a real player to a cup opponent, and counts that fight for the cup", async () => {
+    const db = fakePlayers();
+    const room = await gym(srv);
+    const [a, b] = [await join(srv, room, { token: "account-a" }), await join(srv, room, { token: "account-b" })];
+    search(a, b);
+    await until(() => a.got.matched.length && b.got.matched.length);
+    assert.deepStrictEqual(a.last("matched").cup, { fight: 1, of: 5 });
+    assert.strictEqual((await a.room.request("botStart", { cup: true })).ok, false);
+    b.room.send("quit");
+    await rewards(1, a, b);
+    assert.deepStrictEqual([db.docs.get("a").cup, db.docs.get("b").cup], [1, 0], "quitting does not count");
+  });
+  it("gives cup opponents no name of anybody in the room", () => {
+    const rest = NAMES.slice(1);
+    assert.strictEqual(cupFoe([...rest.map((n) => n.toUpperCase())]).name, NAMES[0]);
+    assert.ok(cupFoe(NAMES).name);
   });
   it("introduces rivals", async () => {
     const r = (id: string) => ({ n: 20, rd: 60, r: 1500, rivals: [{ id, close: 2, wins: 2, losses: 1, last: 1 }] });

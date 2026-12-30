@@ -29,6 +29,7 @@ export const ITEMS = [
   I('gloves', 'gl-ember', 'Ember', 'epic', 4200, { gloves: '#ff5a14', glow: true }),
   I('gloves', 'gl-gold', 'Solid Gold', 'legendary', 12000, { gloves: '#ffc93c' }),
   I('gloves', 'gl-neon', 'Neon Gloves', 'legendary', 0, { gloves: '#39ff9c', glow: true, video: true }),
+  I('gloves', 'gl-rookie', 'Rookie Cup Gloves', 'rare', 0, { gloves: '#1fc7b6', prize: 'ROOKIE CUP' }),
   I('shorts', 'sh-red', 'Corner Red', 'common', 0, { shorts: '#b30f16', trim: '#f2c14e' }),
   I('shorts', 'sh-navy', 'Navy', 'common', 400, { shorts: '#1b2f66', trim: '#dfe7ff' }),
   I('shorts', 'sh-moss', 'Moss', 'common', 400, { shorts: '#3d5b2c', trim: '#e8e2b0' }),
@@ -38,6 +39,7 @@ export const ITEMS = [
   I('shorts', 'sh-carbon', 'Carbon', 'epic', 3900, { shorts: '#23262e', trim: '#ff3a30' }),
   I('shorts', 'sh-royal', 'Royal', 'epic', 4600, { shorts: '#0e2f8f', trim: '#ffd45a' }),
   I('shorts', 'sh-champ', 'Golden Champion Shorts', 'legendary', 0, { shorts: '#ffc53a', trim: '#ffffff', metal: true, video: true }),
+  I('shorts', 'sh-rookie', 'Rookie Cup Shorts', 'epic', 0, { shorts: '#0d6f78', trim: '#ffd45a', prize: 'ROOKIE CUP' }),
   I('wraps', 'wr-white', 'Clean White', 'common', 0, { wraps: '#f4f4f0' }),
   I('wraps', 'wr-black', 'Black Tape', 'common', 250, { wraps: '#1a1b20' }),
   I('wraps', 'wr-pink', 'Bubblegum', 'common', 250, { wraps: '#ff8ac0' }),
@@ -127,6 +129,11 @@ export const CHALLENGES = [
   { id: 'rage1', text: 'Use a rage strike', stat: 'rages', goal: 1, cash: 200 },
 ]
 export const challengesOf = (day) => [0, 1, 2].map((i) => CHALLENGES[(day * 3 + i * 4 + (day % 5)) % CHALLENGES.length]).filter((c, i, a) => a.indexOf(c) === i)
+// The Rookie Cup: a new player's first quick matches. Every finished fight moves it on and pays; the
+// final has to be won.
+export const CUP = [{ cash: 150 }, { crates: 1 }, { item: 'gl-rookie' }, { cash: 300 }, { cash: 500, item: 'sh-rookie' }]
+// Once: the first win against another player in a quick match.
+export const FIRST_WIN = { cash: 500, crates: 1 }
 export const CRATE_PRICE = 650
 export const refundOf = (it) => Math.max(60, Math.round((it.price || 3000) * 0.35))
 // Watching videos (Bloxity): progress is counted by the server only.
@@ -156,6 +163,10 @@ export function readProfile(doc, now) {
     const id = doc?.gear?.[s]
     if (item(id)?.slot === s && p.owned.includes(id)) p.gear[s] = id
   }
+  // Saves from before the cup: whoever has fought a while is no rookie.
+  p.cup = Number.isFinite(doc?.cup) ? clampInt(doc.cup, CUP.length) : p.fights >= CUP.length ? CUP.length : 0
+  p.cupWon = doc?.cupWon === true
+  p.firstWin = doc?.firstWin === true // its reward has been taken
   const nums = (v, max) => (Array.isArray(v) ? [...new Set(v.filter((n) => Number.isInteger(n) && n >= 0 && n < max))] : [])
   p.passClaimed = nums(doc?.passClaimed, PASS.length)
   p.dailyClaimed = nums(doc?.dailyClaimed, DAILY.length)
@@ -274,6 +285,11 @@ const ACTIONS = {
     p.challengeClaimed.push(id)
     return { ok: true, id, got: give(p, { cash: c.cash }, now) }
   },
+  claimFirstWin(p, _a, now) {
+    if (p.firstWin || p.onlineWins < 1) return no('locked')
+    p.firstWin = true
+    return { ok: true, got: give(p, FIRST_WIN, now) }
+  },
   spin(p, _a, now, rand) {
     if (p.spins < 1) return no('none')
     if (p.spins >= SPIN.cap) p.spinAt = now + SPIN.every
@@ -292,8 +308,8 @@ export function act(p, action, now, rand = Math.random) {
 // --- After a fight ----------------------------------------------------------------------------
 // f: the fight state (sim.js); me: this player's corner; mode: 'career' | 'quick' | 'online'.
 // mult: live event multipliers { cash, xp }. share: part of the pay that is given (less for fighting
-// the same person again and again). Returns everything the results screen shows.
-export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult = {}, share = 1 }) {
+// the same person again and again). cup: counts for the Rookie Cup. Returns everything the results screen shows.
+export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult = {}, share = 1, cup = false }) {
   refresh(p, now)
   const r = f.result
   const s = f.f[me].s
@@ -357,9 +373,20 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
     p.step++
     advanced = true
   }
+  let cupStep = null
+  if (cup && !quit && p.cup < CUP.length) {
+    const fight = p.cup + 1
+    const final = fight === CUP.length
+    if (final && !won) cupStep = { fight, of: CUP.length, again: true }
+    else {
+      p.cup = fight
+      if (final) p.cupWon = true
+      cupStep = { fight, of: CUP.length, champion: final, got: give(p, CUP[fight - 1], now) }
+    }
+  }
   const today = { landed: s.landed, wins: won ? 1 : 0, kos: ko ? 1 : 0, perfect: s.perfect, counters: s.counters, body: s.zones[1], legs: s.zones[2], fights: quit ? 0 : 1, combo4: s.best >= 4 ? 1 : 0, slips: s.slips ?? 0, heavies: s.heavies ?? 0, walls: s.walls ?? 0, rages: s.rages ?? 0 }
   for (const c of challengesOf(p.challengeDay)) p.challenge[c.id] = Math.min(c.goal, (p.challenge[c.id] ?? 0) + today[c.stat])
-  return { won, draw, ko, method: r.method, share, cash, xp, lines, before, after, levels, advanced, belt, seconds: Math.round(r.total / TICK_RATE) }
+  return { won, draw, ko, method: r.method, share, cash, xp, lines, before, after, levels, advanced, belt, cup: cupStep, seconds: Math.round(r.total / TICK_RATE) }
 }
 
 // Ribbons earned by a finished online fight or career moment (server side).
