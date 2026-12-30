@@ -2,7 +2,7 @@
   "private": true,
   "name": "ragdoll-mma-club-server",
   "version": "0.1.0",
-  "description": "Colyseus server for Ragdoll MMA Club: the 16-player fight gym, rewards and saved progress",
+  "description": "Colyseus server for Ragdoll MMA Club: the 50-player fight gym, rewards and saved progress",
   "type": "module",
   "main": "build/index.js",
   "engines": {

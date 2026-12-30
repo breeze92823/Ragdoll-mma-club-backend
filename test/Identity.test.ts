@@ -92,7 +92,7 @@ describe("identity and saves", () => {
     await until(() => !room.seats.has(a.id));
     assert.ok(room.seats.has(b.id));
   });
-  it("lists the top players and holds 16, not 17", async () => {
+  it("lists the top players and holds 50, not 51", async () => {
     fakePlayers([{ _id: "a", username: "Ann", wins: 9 }, { _id: "b", username: "Bo", wins: 4 }]);
     __resetLeaderboardForTest();
     const room = await gym(srv);
@@ -101,8 +101,8 @@ describe("identity and saves", () => {
     await until(() => a.last("leaderboard"));
     assert.deepStrictEqual(a.last("leaderboard").boards.wins, [{ name: "Ann", value: 9 }, { name: "Bo", value: 4 }]);
     assert.strictEqual(a.last("leaderboard").ranks.wins, 2);
-    await Promise.all(Array.from({ length: 15 }, () => join(srv, room, {})));
-    assert.strictEqual(room.seats.size, 16);
+    await Promise.all(Array.from({ length: 49 }, () => join(srv, room, {})));
+    assert.strictEqual(room.seats.size, 50);
     await assert.rejects(srv.connectTo(room as any, {}));
   });
   it("bounds the lobby pose and cleans names", async () => {

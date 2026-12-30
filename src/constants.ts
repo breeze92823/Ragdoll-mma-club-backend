@@ -1,6 +1,6 @@
-// Players per gym: up to 8 one-on-one fights at once. The deploy workflow reads this number and
+// Players per gym (the Bloxity default): up to 25 one-on-one fights at once. The deploy workflow reads this number and
 // sends it to Bloxity as `roomSize` (never `seatCap`).
-export const ROOM_MAX_CLIENTS = 16;
+export const ROOM_MAX_CLIENTS = 50;
 // The game registered on Bloxity; hosting injects the real one.
 export const GAME_ID = process.env.BLOXITY_GAME_ID || "ragdoll-mma-club";
 export const API_URL = (process.env.BLOXITY_API_URL || "https://api.bloxity.io").replace(/\/$/, "");

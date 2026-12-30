@@ -223,13 +223,13 @@ describe("the gym", () => {
     assert.strictEqual(db.docs.get("p").onlineWins, 0, "bot fights never count online");
     assert.strictEqual((await a.room.request("botEnd", { log })).ok, false, "paid once");
   });
-  it("runs 8 fights between 16 players at 30 ticks a second", async function () {
+  it("runs 25 fights between 50 players at 30 ticks a second", async function () {
     this.timeout(40000);
     const room = await gym(srv);
-    const ps = await Promise.all(Array.from({ length: 16 }, () => join(srv, room, {})));
+    const ps = await Promise.all(Array.from({ length: 50 }, () => join(srv, room, {})));
     for (const p of ps) p.room.send("queue", { on: true });
     await matched(...ps);
-    assert.strictEqual(room.fights.size, 8);
+    assert.strictEqual(room.fights.size, 25);
     for (const p of ps) p.room.send("ready");
     await until(() => ps.every((p) => p.got.snap.length > 2));
     const seq = new Map(ps.map((p) => [p.id, 1]));
@@ -249,7 +249,7 @@ describe("the gym", () => {
     const cpu = process.cpuUsage(cpu0);
     const rates = ids.map((id, i) => ((room.fights.get(id)?.state.tick ?? NaN) - ticks0[i]) / secs).filter(Number.isFinite);
     const bytes = JSON.stringify(ps[0].last("snap")).length;
-    console.log(`      tick rate ${Math.min(...rates).toFixed(1)}..${Math.max(...rates).toFixed(1)}, cpu ${(((cpu.user + cpu.system) / 1e6 / secs) * 100).toFixed(0)}% of a core (16 test clients included), snapshot ~${bytes} chars`);
-    assert.ok(rates.length >= 6 && Math.min(...rates) > 28 && Math.max(...rates) < 32);
+    console.log(`      tick rate ${Math.min(...rates).toFixed(1)}..${Math.max(...rates).toFixed(1)}, cpu ${(((cpu.user + cpu.system) / 1e6 / secs) * 100).toFixed(0)}% of a core (50 test clients included), snapshot ~${bytes} chars`);
+    assert.ok(rates.length >= 19 && Math.min(...rates) > 28 && Math.max(...rates) < 32);
   });
 });
