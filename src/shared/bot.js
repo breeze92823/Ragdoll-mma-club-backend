@@ -10,7 +10,7 @@ const { sqrt, floor } = Math
 export const STYLES = {
   pressure: { name: 'Pressure fighter', range: 1.6, aggression: 0.85, block: 0.45, counter: 0.3, circle: 0.35, combos: [[JAB, CROSS], [JAB, JAB, CROSS], [CROSS, BODY_KICK], [JAB, CROSS, LEG_KICK], [JAB]] },
   counter: { name: 'Counter-puncher', range: 2, aggression: 0.35, block: 0.7, counter: 0.9, circle: 0.7, combos: [[JAB], [CROSS], [JAB, CROSS], [CROSS, HEAD_KICK]] },
-  kicker: { name: 'Kicker', range: 1.92, aggression: 0.6, block: 0.45, counter: 0.4, circle: 0.55, combos: [[LEG_KICK], [LEG_KICK, BODY_KICK], [JAB, HEAD_KICK], [BODY_KICK], [JAB, LEG_KICK], [HEAD_KICK]] },
+  kicker: { name: 'Kicker', range: 1.92, aggression: 0.7, block: 0.6, counter: 0.5, circle: 0.55, combos: [[LEG_KICK, CROSS, HEAD_KICK], [JAB, CROSS, HEAD_KICK], [LEG_KICK, BODY_KICK], [JAB, BODY_KICK], [HEAD_KICK]] },
   defender: { name: 'Defender', range: 2.1, aggression: 0.3, block: 0.9, counter: 0.6, circle: 0.6, combos: [[JAB], [JAB, CROSS], [LEG_KICK], [BODY_KICK]] },
 }
 

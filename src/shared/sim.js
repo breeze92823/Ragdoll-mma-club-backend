@@ -50,10 +50,13 @@ function newFighter(side, mods) {
     fx: -side, fz: 0, // facing, unit vector
     st: IDLE, t: 0, dur: 0,
     move: 0, slow: 1, power: 1, hit: 0, atk: 0, // current strike; atk counts strikes started
-    zone: 0, blockT: 0, sinceBlock: 99, perfectOk: 0, guard: RULES.guardMax, guardT: 0,
+    hitAt: 0, link: 0, linkT: 0, rest: 0, // strings: tick of contact, strikes so far, time left to add one, forced pause
+    chain: 0, // hits taken in a row without a free moment
+    // held: guard button last tick; blockT: ticks since it was pressed; sinceBlock: since it was let go
+    zone: 0, held: 0, blockT: 99, sinceBlock: 99, perfectOk: 0, guard: RULES.guardMax, guardT: 0,
     hp: [100, 100, 100],
     sta: 100, staT: 0,
-    buf: 0, bufT: 0,
+    buf: 0, bufT: 0, buf2: 0, buf2T: 0, // the next two strikes asked for
     combo: 0, comboT: 0,
     rocked: 0, rockedOnce: 0,
     kd: 0, up: 0, safe: 0, // safe: ticks in which nothing can hurt them (after a revive)
@@ -71,6 +74,7 @@ export function createFight({ seed = 1, modsA, modsB, revives = 0, rounds = RULE
     phase: 'ready', pt: RULES.readyTicks,
     round: 1, rounds, clock: RULES.roundTicks,
     down: -1, count: 0,
+    stop: 0, // ticks both fighters stay frozen after a hit; the clock waits too
     revives, revived: 0,
     cards: [], // per round: three judges' [a, b]
     result: null,
@@ -91,13 +95,18 @@ const setState = (f, st, dur = 0) => {
   f.dur = dur
 }
 
+const forget = (f) => {
+  f.buf = f.bufT = f.buf2 = f.buf2T = 0
+}
+
 function toCorner(f, side) {
   f.x = side * RULES.startX
   f.z = 0
   f.vx = f.vz = f.kx = f.kz = 0
   f.fx = -side
   f.fz = 0
-  f.buf = f.bufT = 0
+  forget(f)
+  f.link = f.linkT = f.rest = f.chain = 0
   f.pend = null
 }
 
@@ -132,6 +141,12 @@ export function step(s, inA, inB) {
       }
     }
   }
+  for (let i = 0; i < 2; i++) listen(s.f[i], ins[i])
+  if (s.stop > 0) {
+    // Hit freeze: nothing moves and no timer runs, but every press was heard.
+    s.stop--
+    return ev
+  }
   for (let i = 0; i < 2; i++) control(s, i, ins[i], ev)
   for (let i = 0; i < 2; i++) strike(s, i, ev)
   move(s, ins)
@@ -140,6 +155,29 @@ export function step(s, inA, inB) {
   else if (s.phase === 'fight' && --s.clock <= 0) endRound(s, ev)
   if (s.phase === 'fight' && s.clock === 10 * TICK_RATE) ev.push({ k: 'tenSeconds' })
   return ev
+}
+
+// The buttons, heard in every tick, frozen or not.
+function listen(f, input) {
+  const press = inPress(input)
+  const want = inBlock(input)
+  if (want && !f.held) {
+    // Only a fresh press can be a perfect block.
+    f.perfectOk = f.sinceBlock >= RULES.perfectCooldown ? 1 : 0
+    f.blockT = 0
+    f.sinceBlock = 0
+    if (f.st === HURT) forget(f) // changed their mind: guard instead of the strike asked for before
+  } else if (want && want !== f.held) f.perfectOk = 0
+  f.held = want
+  if (press >= 1 && press <= 5) {
+    if (f.bufT > 0) {
+      f.buf2 = press
+      f.buf2T = RULES.buffer
+    } else {
+      f.buf = press
+      f.bufT = RULES.buffer
+    }
+  }
 }
 
 // Timers, guard, buffered strikes.
@@ -154,49 +192,56 @@ function control(s, i, input, ev) {
   if (f.guardT > 0) f.guardT--
   else f.guard = min(RULES.guardMax, f.guard + 14 * DT)
 
-  const press = inPress(input)
-  if (press >= 1 && press <= 5) {
-    f.buf = press
-    f.bufT = RULES.buffer
-  } else if (f.bufT > 0) f.bufT--
+  if (f.linkT > 0) f.linkT--
+  if (f.rest > 0) f.rest--
+  f.blockT = min(99, f.blockT + 1)
+  f.sinceBlock = inBlock(input) ? 0 : min(99, f.sinceBlock + 1)
+
+  // Presses fade, except while stunned: the strike asked for comes out when the stun ends.
+  if (f.st !== HURT) {
+    if (f.buf2T > 0) f.buf2T--
+    if (f.bufT > 0 && --f.bufT === 0) nextPress(f)
+  }
 
   if ((f.st === HURT || f.st === RISING) && f.t >= f.dur) setState(f, IDLE)
-  if (s.phase !== 'fight') f.bufT = 0 // no strikes at a downed fighter
+  if (s.phase !== 'fight') forget(f) // no strikes at a downed fighter
 
   if (f.st === ATTACK) {
     const m = MOVES[f.move]
-    const landedAt = Math.ceil(m.windup * f.slow) + m.active
-    // A strike that landed can flow straight into the next one.
-    if (f.hit === 1 && f.t > landedAt && f.bufT > 0) startStrike(f, ev, i)
-    else if (f.t >= landedAt + Math.ceil(m.recovery * f.slow)) setState(f, IDLE)
+    const end = Math.ceil(m.windup * f.slow) + m.active + Math.ceil((f.hit === 2 ? m.whiff : m.recovery) * f.slow)
+    // A strike that reached its target can flow into the next one or back to the guard.
+    if (f.hit === 1 && f.t >= f.hitAt + RULES.cancel) {
+      if (f.bufT > 0 && f.rest === 0) startStrike(f, ev, i)
+      else if (inBlock(input) && f.bufT === 0) setState(f, IDLE)
+    }
+    if (f.st === ATTACK && f.t >= end) setState(f, IDLE)
   }
   const want = inBlock(input)
   if (f.st === IDLE || f.st === BLOCK) {
-    if (f.bufT > 0) startStrike(f, ev, i)
+    if (f.bufT > 0 && f.rest === 0) startStrike(f, ev, i)
     else if (want) {
-      if (f.st !== BLOCK) {
-        f.perfectOk = f.sinceBlock >= RULES.perfectCooldown ? 1 : 0
-        setState(f, BLOCK)
-        f.blockT = 0
-        f.zone = want
-      } else if (f.zone !== want) {
-        f.zone = want
-        f.blockT = 0
-        f.perfectOk = 0
-      }
-      f.blockT++
+      if (f.st !== BLOCK) setState(f, BLOCK)
+      f.zone = want
     } else if (f.st === BLOCK) setState(f, IDLE)
   }
-  f.sinceBlock = f.st === BLOCK ? 0 : f.sinceBlock + 1
+}
+
+const nextPress = (f) => {
+  f.buf = f.buf2
+  f.bufT = f.buf2T
+  f.buf2 = f.buf2T = 0
 }
 
 function startStrike(f, ev, i) {
   const m = MOVES[f.buf]
   const tired = f.sta < RULES.tired ? 1 - f.sta / RULES.tired : 0
   f.move = f.buf
-  f.bufT = 0
+  nextPress(f)
+  if (f.bufT > 0) f.bufT = RULES.buffer // its turn comes only now, so its time starts now
+  f.link = f.linkT > 0 && f.link < RULES.linkMax ? f.link + 1 : 1
+  f.linkT = 0
   f.slow = (1 + 0.7 * tired) * (f.rocked > 0 ? 1.25 : 1)
-  f.power = 1 - 0.5 * tired
+  f.power = (1 - 0.5 * tired) * (f.link > 1 ? 1 : m.solo)
   f.sta = max(0, f.sta - m.stamina)
   f.staT = RULES.staminaDelay
   f.hit = 0
@@ -236,6 +281,9 @@ function strike(s, i, ev) {
   if (d > m.range || (dx * f.fx + dz * f.fz) / d < m.arc) return
   if (o.st === DOWN || o.st === RISING || o.st === OUT || o.safe > 0) return
   f.hit = 1
+  f.hitAt = f.t
+  f.linkT = RULES.linkWindow
+  if (f.link >= RULES.linkMax) f.rest = w + m.active + Math.ceil(m.recovery * f.slow) - f.t
   const counter = o.st === ATTACK && o.hit !== 1
   if (o.grace > 0 && !guards(o, m.zone)) f.pend = { m: f.move, power: f.power, counter, left: o.grace, id: f.atk }
   else land(s, i, f.move, f.power, counter, ev, f.atk)
@@ -262,7 +310,9 @@ function land(s, i, moveId, power, counter, ev, id) {
       setState(f, HURT, RULES.perfectStun)
       f.kx = -nx * 1.6
       f.kz = -nz * 1.6
-      ev.push({ k: 'perfect', i: 1 - i, m: moveId, id })
+      f.chain = 0
+      s.stop = RULES.stopPerfect
+      ev.push({ k: 'perfect', i: 1 - i, m: moveId, id, stop: s.stop })
       return
     }
     o.guard -= (m.guard * power) / o.mods.defence
@@ -274,8 +324,13 @@ function land(s, i, moveId, power, counter, ev, id) {
     if (o.guard <= 0) {
       o.guard = 60
       setState(o, HURT, RULES.guardBreakStun)
-      ev.push({ k: 'guardBreak', i, m: moveId, id })
-    } else ev.push({ k: 'blocked', i, m: moveId, id })
+      o.chain = 0
+      s.stop = RULES.stopBreak
+      ev.push({ k: 'guardBreak', i, m: moveId, id, stop: s.stop })
+    } else {
+      s.stop = max(s.stop, RULES.stopBlock)
+      ev.push({ k: 'blocked', i, m: moveId, id, stop: RULES.stopBlock })
+    }
     return
   }
 
@@ -299,14 +354,17 @@ function land(s, i, moveId, power, counter, ev, id) {
   if (counter) f.s.counters++
 
   const wasRocked = o.rocked > 0
-  // Long combos stagger less and less, so nobody can be locked in place.
-  setState(o, HURT, max(3, m.stagger + (counter ? 4 : 0) - (f.combo - 1) * 2))
+  // The first hits of a combo hold the victim until the next one can land; from the third on the
+  // stagger is short, so nobody can be locked in place. What the victim pressed is kept.
+  o.chain = o.st === HURT ? o.chain + 1 : 1
+  const stagger = m.stagger + (counter ? 4 : 0)
+  setState(o, HURT, o.chain < 3 ? stagger : min(stagger, o.chain === 3 ? RULES.chainStun : RULES.chainEnd))
   o.combo = 0
-  o.bufT = 0
+  s.stop = min(RULES.stopMax, max(s.stop, m.stop + (counter ? 1 : 0)))
   o.kx += nx * m.knock * (counter ? 1.3 : 1)
   o.kz += nz * m.knock * (counter ? 1.3 : 1)
 
-  const e = { k: 'hit', i, m: moveId, zone, dmg: dealt, counter: counter ? 1 : 0, combo: f.combo, rocked: 0, nx, nz, id }
+  const e = { k: 'hit', i, m: moveId, zone, dmg: dealt, counter: counter ? 1 : 0, combo: f.combo, rocked: 0, nx, nz, id, stop: s.stop }
   ev.push(e)
 
   if (o.hp[HEAD] <= 0) return finish(s, i, 'KO', ev, e)
@@ -334,6 +392,7 @@ function knockDown(s, i, ev, e) {
   s.f[1 - i].s.kd++
   s.f[1 - i].r.kd++
   setState(o, DOWN)
+  s.stop = 0 // the count starts at once; the picture has its own freeze here
   s.phase = 'count'
   s.down = i
   s.count = 0
@@ -399,8 +458,10 @@ function move(s, ins) {
       const m = MOVES[f.move]
       const w = Math.ceil(m.windup * f.slow)
       if (f.t <= w && d > RULES.minGap + 0.05) {
-        f.x += (f.fx * m.lunge) / w
-        f.z += (f.fz * m.lunge) / w
+        // Step in as far as needed to arrive just inside the reach, within limits.
+        const go = max(m.lunge / w, min(m.step / w, (d - m.range + 0.12) / (w - f.t + 1)))
+        f.x += f.fx * go
+        f.z += f.fz * go
       }
     }
     f.x += (f.vx + f.kx) * DT
@@ -470,6 +531,7 @@ function endRound(s, ev) {
     s.pt = RULES.breakTicks
     for (const f of s.f) {
       f.pend = null
+      forget(f)
       f.sta = 100
       f.guard = RULES.guardMax
       f.rocked = 0
@@ -499,6 +561,7 @@ function finish(s, winner, method, ev, e) {
 function over(s, winner, method, ev) {
   s.phase = 'over'
   s.down = -1
+  s.stop = 0
   for (const f of s.f) f.pend = null
   s.result = { winner, method, round: s.round, time: RULES.roundTicks - s.clock, total: (s.round - 1) * RULES.roundTicks + RULES.roundTicks - s.clock }
   ev.push({ k: 'over', winner, method })
