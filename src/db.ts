@@ -2,31 +2,18 @@ import { MongoClient, type Collection } from "mongodb";
 
 import { LEADERBOARD_STATS } from "./constants.js";
 
-// Bloxity Legion hosting injects MONGODB_URI per game+channel -- an isolated database with
-// scoped credentials. A local `npm start` normally has no Mongo reachable, so a missing or
-// unreachable URI must degrade to "no persistence" rather than crash the room.
+// Bloxity Legion hosting injects MONGODB_URI per game+channel. A local `npm start` normally has no
+// Mongo, so a missing or unreachable one degrades to "no persistence" rather than crashing.
 
-// One player's saved career. Every field is written by the server only: no client message carries
-// any of them (see GymRoom.ts `reward`).
+// One player's save: the profile of shared/economy.js, stored flat, plus who and when. Only the
+// server writes it. `rev` goes up by one per write and guards against two servers overwriting
+// each other (profiles.ts).
 export interface PlayerDoc {
-  _id: string; // Bloxity user id -- see GymRoom.ts (guests are never saved)
-  username?: string; // display name as of the last save
-  cash?: number; // the only currency, earned by fighting
-  xp?: number;
-  wins?: number;
-  losses?: number;
-  knockouts?: number; // fights won by knockout
-  bestStreak?: number; // most wins in a row
-  lastSeen?: number; // epoch ms of the last activity
-  // Spin wheel (spin.ts)
-  spins?: number; // spins ready to use
-  spinAt?: number; // epoch ms the next free spin arrives
-  // Daily Reward (daily.ts)
-  dailyDay?: number; // days unlocked this cycle
-  dailyLast?: number; // UTC day index of the last unlock
-  dailyClaimed?: number[]; // claimed day indexes this cycle
-  version: number;
-  updatedAt: Date;
+  _id: string; // Bloxity account id (guests are never saved)
+  username?: string;
+  rev?: number;
+  updatedAt?: Date;
+  [field: string]: unknown;
 }
 
 let client: MongoClient | null = null;
@@ -41,13 +28,10 @@ export async function connectDb(): Promise<void> {
   try {
     client = new MongoClient(uri);
     await client.connect();
-    // No dbName passed to .db() -- the injected URI already points at this game+channel's database.
+    // No dbName: the injected URI already points at this game+channel's database.
     players = client.db().collection<PlayerDoc>("players");
     console.log("[db] connected to MongoDB");
-    // The leaderboards sort and count by these (leaderboard.ts).
-    for (const stat of LEADERBOARD_STATS) {
-      players.createIndex({ [stat]: -1 }).catch((err) => console.warn(`[db] index on ${stat} failed`, err));
-    }
+    for (const stat of LEADERBOARD_STATS) players.createIndex({ [stat]: -1 }).catch((err) => console.warn(`[db] index on ${stat} failed`, err));
   } catch (err) {
     console.warn("[db] connect failed -- player progress will not persist:", err);
     client = null;
@@ -55,12 +39,12 @@ export async function connectDb(): Promise<void> {
   }
 }
 
-// Null whenever Mongo is unset/unreachable -- every caller must treat that as "skip persistence".
+// Null whenever Mongo is unset or unreachable: every caller treats that as "skip persistence".
 export function getPlayers(): Collection<PlayerDoc> | null {
   return players;
 }
 
-// Test-only seam: exercise the save/load logic against an in-memory fake collection.
+// Test-only seam.
 export function __setPlayersForTest(fake: Collection<PlayerDoc> | null): void {
   players = fake;
 }

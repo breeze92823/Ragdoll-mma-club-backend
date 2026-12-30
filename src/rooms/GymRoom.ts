@@ -1,304 +1,547 @@
-import { Room, Client, CloseCode } from "colyseus";
-import { GymState, PlayerState } from "./schema/GymState.js";
-import { CASH_MAX, DAILY_CASH, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
-import { getPlayers, type PlayerDoc } from "../db.js";
-import { readProgress, type Progress } from "../progress.js";
-import { accrue, rollWedge, spinStateFrom, type SpinState } from "../spin.js";
-import { claimDaily, dailyFields, dailyView, readDaily, rollDaily, type DailyState } from "../daily.js";
-import { applyAvatar, applyPose } from "../presence.js";
+import { Room, type Client } from "colyseus";
+
+import * as bloxity from "../bloxity.js";
+import { CHALLENGE_SECONDS, EMOTE_MAX_LEN, LEADERBOARD_EVERY_MS, OUTFIT_MAX_LEN, QUEUE_BOT_SECONDS, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, TICK_MS } from "../constants.js";
+import { SHARED_VERSION, act, give, levelOf, modsFor, readProfile, replayFight, ribbonsFor, settleFight, type FightState, type Profile, type Settled } from "../economy.js";
+import { cleanName, cleanPfp, verifyToken, type Account } from "../identity.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
+import { LiveFight } from "../liveFight.js";
+import { applyAvatar, applyPose } from "../presence.js";
+import { loadProfile, saveProfile } from "../profiles.js";
+import { FightInfo, GymState, PlayerState } from "./schema/GymState.js";
 
-function sanitizeName(raw: unknown): string {
-  return typeof raw === "string" ? raw.slice(0, NAME_MAX) : "";
+// Everything the server knows about one connection.
+interface Seat {
+  client: Client;
+  p: PlayerState;
+  account: Account | null; // null = guest
+  guestId: string;
+  profile: Profile;
+  loaded: boolean; // false until the save has been read: nothing is paid or written before
+  job: Promise<unknown>; // profile changes run one after another
+  epoch: number; // goes up when the identity changes, so late answers are dropped
+  queuedAt: number;
+  offered: boolean;
+  fight: LiveFight | null;
+  watching: string;
+  bot: null | { seed: number; foeStep: number; mods: Record<string, number>; startedAt: number; revives: number };
+  spareRevive: boolean;
+  rewardable: null | { cash: number; at: number }; // last fight's Cash, for "double it" videos
+  tokens: number; // request budget, refilled over time
+  tokensAt: number;
 }
+interface JoinOptions { token?: unknown; username?: unknown; pfp?: unknown; outfit?: unknown; pose?: unknown; avatar?: unknown; version?: unknown }
 
-function sanitizePfp(raw: unknown): string {
-  return typeof raw === "string" && raw.length <= PFP_MAX_LEN && /^https?:\/\//i.test(raw) ? raw : "";
-}
+const GEAR_ORDER = ["gloves", "shorts", "wraps", "walkout", "ko", "pose"];
+let nextFight = 1;
+let nextGuest = 1;
 
 /**
- * The fight gym: every client joins via `client.joinOrCreate("gym", { userId, username })`. Holds
- * the lobby roster and each signed-in player's progress (MongoDB, see db.ts) -- the client keeps no
- * save of its own. The server decides every reward; clients only ask. Full rooms spill into a fresh
- * one automatically (maxClients).
+ * The fight gym. Sixteen players share a lobby and fight each other in up to eight fights at once,
+ * all in this one room: nobody is ever moved to another. The server owns identity, saves, fights,
+ * results and rewards; clients send wishes and button presses.
  */
 export class GymRoom extends Room<{ state: GymState }> {
   state = new GymState();
   maxClients = ROOM_MAX_CLIENTS;
-
-  // sessionId -> user id (Bloxity id). Deliberately NOT part of GymState: it only gates this
-  // room's own Mongo reads/writes. Guests have no entry.
-  userIds = new Map<string, string>();
-
-  // sessionIds that already got a progress/noProgress answer for their current identity.
-  private identified = new Set<string>();
-  // sessionId -> career numbers, set once the current identity's save has been read (until then
-  // nothing is paid or written). Guests and serverless sessions keep theirs here only.
-  private progress = new Map<string, Progress>();
-  // sessionId -> Spin wheel state (spin.ts), set once the session's save has been read. Kept for
-  // guests and serverless sessions too (it then lasts the connection).
-  private spinStates = new Map<string, SpinState>();
-  // sessionId -> Daily Reward state (daily.ts), read with the save. Guests and serverless sessions
-  // keep theirs here only (like the rest of their progress, it lasts the session).
-  private dailies = new Map<string, DailyState>();
+  seats = new Map<string, Seat>();
+  fights = new Map<string, LiveFight>();
+  private challenges = new Map<string, { to: string; until: number }>(); // from -> to
+  private rematches = new Map<string, { with: string; until: number }>();
 
   messages = {
-    // Claims Daily Reward day `msg.day` (0-based). The server decides and pays: answers
-    // `dailyResult` { ok, day, cash (the prize), totalCash, ...state } or { ok: false, reason }.
-    claimDaily: async (client: Client, msg: { day?: unknown }) => {
-      const s = this.dailies.get(client.sessionId);
-      const day = msg?.day;
-      if (!s || !this.progress.has(client.sessionId)) return client.send("dailyResult", { ok: false, day, reason: "loading" });
-      if (rollDaily(s)) void this.saveDaily(client.sessionId, s); // midnight passed while online
-      if (!claimDaily(s, day)) return client.send("dailyResult", { ok: false, day, reason: "locked", ...dailyView(s) });
-      const cash = DAILY_CASH[day as number];
-      const totalCash = await this.reward(client.sessionId, cash, dailyFields(s));
-      if (totalCash === null) {
-        s.claimed = s.claimed.filter((i) => i !== day); // not stored: not claimed
-        return client.send("dailyResult", { ok: false, day, reason: "save", ...dailyView(s) });
+    // --- Identity and progress ---
+    identify: async (client: Client, m: JoinOptions) => {
+      const s = this.seats.get(client.sessionId);
+      if (s && this.spend(s, 5)) await this.identify(s, m);
+    },
+    // Shop, upgrades, crates, dailies... Answers { ok, reason?, ..., profile }.
+    act: (client: Client, action: unknown) => this.change(client, (p, now) => act(p, action, now)),
+
+    // --- Bot fights: played on the client, checked here from the input log ---
+    botStart: (client: Client, m: { step?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      const foeStep = m?.step;
+      if (!s?.loaded || s.fight || !Number.isInteger(foeStep) || (foeStep as number) < 0 || (foeStep as number) > s.profile.step) return { ok: false };
+      this.unqueueFor(s, "bot");
+      s.bot = { seed: (Math.random() * 2 ** 31) | 0, foeStep: foeStep as number, mods: modsFor(s.profile.up), startedAt: Date.now(), revives: s.spareRevive ? 1 : 0 };
+      s.spareRevive = false;
+      return { ok: true, seed: s.bot.seed, mods: s.bot.mods, revives: s.bot.revives };
+    },
+    botEnd: async (client: Client, m: { log?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      const b = s?.bot;
+      if (!s || !b) return { ok: false, reason: "none" };
+      s.bot = null;
+      if (s.p.busy === "bot") s.p.busy = "";
+      const state = replayFight(b, m?.log);
+      // Real time must have passed too, or the log was not played but computed.
+      if (!state || Date.now() - b.startedAt < (state.tick / 30) * 1000 * 0.85) return { ok: false, reason: "invalid" };
+      return this.settle(s, state, 0, "career", b.foeStep);
+    },
+    botQuit: (client: Client) => {
+      const s = this.seats.get(client.sessionId);
+      if (!s) return;
+      s.bot = null;
+      if (s.p.busy === "bot") s.p.busy = "";
+    },
+
+    // --- Finding a fight ---
+    queue: (client: Client, m: { on?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      if (!s || s.fight) return;
+      if (m?.on !== true) {
+        s.queuedAt = 0;
+        if (s.p.busy === "queue") s.p.busy = "";
+        return;
       }
-      client.send("dailyResult", { ok: true, day, cash, totalCash, ...dailyView(s) });
+      s.queuedAt = Date.now();
+      s.offered = false;
+      if (!s.bot) s.p.busy = "queue";
+      this.pair();
     },
-    // The client's countdown reached the next UTC day: unlock it (server clock) and answer `daily`.
-    dailyRefresh: (client: Client) => {
-      const s = this.dailies.get(client.sessionId);
-      if (!s || !this.progress.has(client.sessionId)) return;
-      if (rollDaily(s)) void this.saveDaily(client.sessionId, s);
-      client.send("daily", dailyView(s));
+    challenge: (client: Client, m: { to?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      const to = typeof m?.to === "string" ? this.seats.get(m.to) : undefined;
+      if (!s || !to || to === s || s.fight || to.fight || !this.spend(s, 2)) return { ok: false, reason: "busy" };
+      // Two people challenging each other simply want to fight.
+      if (this.challenges.get(m.to as string)?.to === client.sessionId) return this.accept(s, m.to as string);
+      this.challenges.set(client.sessionId, { to: m.to as string, until: Date.now() + CHALLENGE_SECONDS * 1000 });
+      to.client.send("challenge", { from: client.sessionId, name: s.p.username, seconds: CHALLENGE_SECONDS });
+      return { ok: true };
     },
-    // Spin wheel: uses one spin, rolls the prize and pays it here. Answers `spinResult`
-    // { ok, id (SPIN_WEDGES id), cash, totalCash, spins, nextAt, serverTime } or { ok: false, reason }.
-    spin: async (client: Client) => {
-      const s = this.spinStates.get(client.sessionId);
-      if (!s) return client.send("spinResult", { ok: false, reason: "loading" });
-      const now = Date.now();
-      accrue(s, now);
-      if (s.spins < 1) return client.send("spinResult", { ok: false, reason: "none", ...this.spinView(s, now) });
-      s.spins--;
-      accrue(s, now); // dropping below the cap starts the free-spin clock
-      const wedge = rollWedge();
-      const totalCash = await this.reward(client.sessionId, wedge.cash, { spins: s.spins, spinAt: s.nextAt });
-      if (totalCash === null) {
-        s.spins++; // not stored: not spent
-        return client.send("spinResult", { ok: false, reason: "save", ...this.spinView(s, now) });
+    answer: (client: Client, m: { from?: unknown; yes?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      const from = typeof m?.from === "string" ? m.from : "";
+      const c = this.challenges.get(from);
+      if (!s || c?.to !== client.sessionId) return { ok: false, reason: "gone" };
+      if (m.yes === true) return this.accept(s, from);
+      this.challenges.delete(from);
+      this.seats.get(from)?.client.send("declined", { name: s.p.username });
+      return { ok: true };
+    },
+    rematch: (client: Client) => {
+      const s = this.seats.get(client.sessionId);
+      const r = this.rematches.get(client.sessionId);
+      const o = r && this.seats.get(r.with);
+      if (!s || !o || s.fight || o.fight || r.until < Date.now()) return { ok: false, reason: "gone" };
+      const theirs = this.rematches.get(r.with) as { with: string; until: number; wants?: boolean } | undefined;
+      if (theirs?.with === client.sessionId && theirs.wants) {
+        this.start(s, o);
+        return { ok: true };
       }
-      client.send("spinResult", { ok: true, id: wedge.id, cash: wedge.cash, totalCash, ...this.spinView(s, now) });
+      (r as { wants?: boolean }).wants = true;
+      o.client.send("rematch", { name: s.p.username });
+      return { ok: true, waiting: true };
     },
-    // Presence (presence.ts): the sender's pose ~10x/s and its Bloxity look, relayed through the
-    // roster so everyone draws them in the lobby.
-    pose: (client: Client, msg: unknown) => {
-      const p = this.state.players.get(client.sessionId);
-      if (p) applyPose(p, msg);
+
+    // --- In a fight ---
+    ready: (client: Client) => this.vote(client, "ready"),
+    skip: (client: Client) => this.vote(client, "skip"),
+    // [first input number, inputs, newest server tick seen]
+    i: (client: Client, m: unknown) => {
+      const f = this.seats.get(client.sessionId)?.fight;
+      if (f && Array.isArray(m)) f.input(f.corner(client.sessionId), m[0], m[1], m[2]);
     },
-    setAvatar: (client: Client, msg: unknown) => {
-      const p = this.state.players.get(client.sessionId);
-      if (p) applyAvatar(p, msg);
+    quit: (client: Client) => {
+      const f = this.seats.get(client.sessionId)?.fight;
+      f?.quit(f.corner(client.sessionId));
     },
-    // Re-states identity after a login/logout that happens AFTER join (a guest who signs in
-    // mid-session). The server answers with progress/noProgress for the new identity.
-    identify: (client: Client, msg: { username?: string; userId?: string; pfp?: string }) => {
-      const p = this.state.players.get(client.sessionId);
-      if (!p) return;
-      if (typeof msg?.username === "string") p.username = sanitizeName(msg.username);
-      if (typeof msg?.pfp === "string") p.pfp = sanitizePfp(msg.pfp);
-      if (typeof msg?.userId === "string") this.setUserId(client, p, msg.userId);
+    watch: (client: Client, m: { fight?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      if (!s || s.fight) return { ok: false };
+      const f = typeof m?.fight === "string" ? this.fights.get(m.fight) : undefined;
+      s.watching = f ? f.id : "";
+      return f ? { ok: true, ...this.introduce(f), snap: f.snap() } : { ok: false };
     },
+
+    // --- Lobby presence ---
+    pose: (client: Client, m: unknown) => {
+      const s = this.seats.get(client.sessionId);
+      if (!s) return;
+      applyPose(s.p, m);
+      if (s.p.speed > 0.6 && s.p.emote) s.p.emote = "";
+    },
+    setAvatar: (client: Client, m: { avatar?: unknown; outfit?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      if (!s) return;
+      applyAvatar(s.p, m);
+      if (typeof m?.outfit === "string" && m.outfit.length <= OUTFIT_MAX_LEN) s.p.outfit = m.outfit;
+    },
+    emote: (client: Client, m: { id?: unknown }) => {
+      const s = this.seats.get(client.sessionId);
+      if (s) s.p.emote = typeof m?.id === "string" ? m.id.slice(0, EMOTE_MAX_LEN) : "";
+    },
+
+    // --- Videos (rewards are checked with Bloxity, see bloxity.ts) ---
+    video: (client: Client, m: { token?: unknown; kind?: unknown }) => this.video(client, m),
   };
 
-  // Leaderboards (leaderboard.ts): everyone gets the top lists + their own ranks every
-  // LEADERBOARD_EVERY_MS, and once right after their save loads.
   onCreate() {
+    this.setPatchRate(100); // lobby positions; fights have their own messages
+    this.setSimulationInterval((dt) => this.tick(dt), TICK_MS);
     this.clock.setInterval(() => {
-      for (const c of this.clients) void this.sendLeaderboard(c);
+      for (const s of this.seats.values()) void this.sendBoards(s);
     }, LEADERBOARD_EVERY_MS);
+    this.clock.setInterval(() => this.second(), 1000);
+    bloxity.onKnobs(() => this.broadcast("knobs", bloxity.live()));
   }
 
-  // `leaderboard` { boards: { wins|knockouts|bestStreak: [{ name, value }] }, ranks: { stat: n | null } }.
-  private async sendLeaderboard(client: Client) {
-    const userId = this.userIds.get(client.sessionId) ?? "";
-    const [boards, ranks] = await Promise.all([topBoards(), ranksOf(userId)]);
-    if (!this.state.players.has(client.sessionId)) return;
-    try {
-      client.send("leaderboard", { boards, ranks });
-    } catch {
-      // Gone meanwhile.
-    }
-  }
-
-  onJoin(client: Client, options?: { username?: string; userId?: string; pfp?: string; pose?: unknown; avatar?: string }) {
+  onJoin(client: Client, options?: JoinOptions) {
     const p = new PlayerState();
-    p.username = sanitizeName(options?.username);
-    p.pfp = sanitizePfp(options?.pfp);
-    // Presence from the join options, so the others draw the newcomer right away.
     applyPose(p, options?.pose);
     applyAvatar(p, options);
     this.state.players.set(client.sessionId, p);
-    this.setUserId(client, p, typeof options?.userId === "string" ? options.userId : "");
+    const s: Seat = {
+      client, p, account: null, guestId: `guest-${nextGuest++}`, profile: readProfile(null, Date.now()), loaded: false, job: Promise.resolve(), epoch: 0,
+      queuedAt: 0, offered: false, fight: null, watching: "", bot: null, spareRevive: false, rewardable: null, tokens: 30, tokensAt: Date.now(),
+    };
+    this.seats.set(client.sessionId, s);
+    client.send("hello", { version: SHARED_VERSION, knobs: bloxity.live() });
+    void this.identify(s, options ?? {});
   }
 
-  // A deliberate `room.leave()` closes with CONSENTED -- drop the player at once. Anything
-  // else (WiFi blip, backgrounded tab) gets RECONNECT_SECONDS to reconnect with the same session.
-  async onLeave(client: Client, code?: number) {
-    if (code === CloseCode.CONSENTED) {
-      void this.stampLastSeen(client.sessionId);
-      this.forgetSession(client.sessionId);
-      return;
+  // A dropped connection keeps its seat for a while; a deliberate leave does not.
+  async onDrop(client: Client) {
+    const s = this.seats.get(client.sessionId);
+    if (!s) return;
+    s.queuedAt = 0;
+    if (s.p.busy === "queue") s.p.busy = "";
+    if (s.fight) {
+      s.fight.drop(s.fight.corner(client.sessionId), Date.now());
+      this.opponent(s)?.client.send("away", { seconds: s.fight.secondsLeft(s.fight.corner(client.sessionId), Date.now()) });
     }
     try {
       await this.allowReconnection(client, RECONNECT_SECONDS);
     } catch {
-      void this.stampLastSeen(client.sessionId);
-      this.forgetSession(client.sessionId);
+      // Did not come back: onLeave cleans up.
     }
   }
+  onReconnect(client: Client) {
+    const s = this.seats.get(client.sessionId);
+    if (!s) return;
+    s.client = client;
+    const f = s.fight;
+    client.send("hello", { version: SHARED_VERSION, knobs: bloxity.live() });
+    if (s.loaded) this.sendProfile(s);
+    if (f) {
+      const c = f.corner(client.sessionId);
+      f.back(c, Date.now());
+      this.opponent(s)?.client.send("away", { seconds: 0 });
+      client.send("matched", { ...this.introduce(f), corner: c, late: true, ack: f.ack(c), snap: f.snap() });
+    } else client.send("free", {});
+  }
+  onLeave(client: Client) {
+    const s = this.seats.get(client.sessionId);
+    if (!s) return;
+    if (s.fight) {
+      s.fight.quit(s.fight.corner(client.sessionId));
+      this.finish(s.fight);
+    }
+    this.forget(client.sessionId);
+  }
+  onDispose() {
+    this.seats.clear();
+    this.fights.clear();
+  }
+  private forget(id: string) {
+    this.seats.delete(id);
+    this.state.players.delete(id);
+    this.challenges.delete(id);
+    this.rematches.delete(id);
+  }
 
-  // Server-clock "last seen" for a player who has really gone. Call before forgetSession.
-  private async stampLastSeen(sessionId: string) {
-    const userId = this.userIds.get(sessionId);
-    const players = getPlayers();
-    if (!userId || !players) return;
+  // --- Identity -----------------------------------------------------------------------------
+  private async identify(s: Seat, m: JoinOptions) {
+    const epoch = ++s.epoch;
+    s.loaded = false;
+    let account: Account | null = null;
     try {
-      await players.updateOne({ _id: userId }, { $set: { lastSeen: Date.now() } });
+      account = await verifyToken(m?.token);
     } catch (err) {
-      console.warn("[GymRoom] stampLastSeen failed", err);
+      console.warn("[GymRoom] could not verify a token", err);
+      s.client.send("trouble", { what: "login" });
     }
-  }
-
-  // Drops a session's per-connection bookkeeping.
-  private forgetSession(sessionId: string) {
-    this.state.players.delete(sessionId);
-    this.userIds.delete(sessionId);
-    this.identified.delete(sessionId);
-    this.progress.delete(sessionId);
-    this.dailies.delete(sessionId);
-    this.spinStates.delete(sessionId);
-  }
-
-  private spinView(s: SpinState, now: number) {
-    return { spins: s.spins, nextAt: s.nextAt, serverTime: now };
-  }
-
-  // Pays a reward the server decided: adds `cash` and stores it together with `fields` (the spin or
-  // daily state that earned it) in one write, so neither can be saved without the other. Returns the
-  // new Cash total, or null when nothing was paid (save not loaded, or the write failed). With
-  // nowhere to store it (guest / no database) it lasts the session.
-  private async reward(sessionId: string, cash: number, fields: Partial<PlayerDoc>): Promise<number | null> {
-    const progress = this.progress.get(sessionId);
-    if (!progress) return null;
-    const userId = this.userIds.get(sessionId);
-    const players = getPlayers();
-    if (userId && players) {
-      try {
-        await players.updateOne(
-          { _id: userId },
-          {
-            $inc: { cash },
-            $set: { ...fields, username: this.state.players.get(sessionId)?.username || "Player", updatedAt: new Date() },
-            $setOnInsert: { version: 1 },
-          },
-          { upsert: true },
-        );
-      } catch (err) {
-        console.warn("[GymRoom] reward failed", err);
-        return null;
-      }
-    }
-    progress.cash = Math.min(CASH_MAX, progress.cash + cash);
-    return progress.cash;
-  }
-
-  // Stores a session's Daily Reward state. True when stored, or when there is nowhere to store it
-  // (guest / no database: it lives in `dailies` for the session).
-  private async saveDaily(sessionId: string, s: DailyState): Promise<boolean> {
-    const userId = this.userIds.get(sessionId);
-    const players = getPlayers();
-    if (!userId || !players) return true;
+    if (s.epoch !== epoch || !this.seats.has(s.client.sessionId)) return;
+    const wasGuest = !s.account;
+    const guestProfile = s.profile;
+    s.account = account;
+    // Only a verified account has an id; a guest's name is just a label.
+    s.p.userId = account?.userId ?? "";
+    s.p.username = account?.name || cleanName(m?.username) || "Guest";
+    s.p.pfp = account?.pfp || cleanPfp(m?.pfp);
+    s.p.outfit = account?.outfit || (typeof m?.outfit === "string" ? m.outfit.slice(0, OUTFIT_MAX_LEN) : "");
+    if (account) this.evictOthers(s, account.userId);
+    let loaded: { profile: Profile; isNew: boolean };
     try {
-      await players.updateOne(
-        { _id: userId },
-        { $set: { ...dailyFields(s), updatedAt: new Date() }, $setOnInsert: { version: 1 } },
-        { upsert: true },
-      );
-      return true;
+      loaded = await loadProfile(account?.userId ?? "", account?.carriedFrom);
     } catch (err) {
-      console.warn("[GymRoom] saveDaily failed", err);
-      return false;
+      // The save exists but cannot be read now: play on, but pay and write nothing.
+      console.warn("[GymRoom] load failed", err);
+      s.client.send("trouble", { what: "save" });
+      return;
     }
+    if (s.epoch !== epoch || !this.seats.has(s.client.sessionId)) return;
+    // A guest who signs in to a brand-new account keeps what they earned this session.
+    s.profile = account && loaded.isNew && wasGuest && guestProfile.fights > 0 ? { ...guestProfile, rev: 0 } : loaded.profile;
+    s.loaded = true;
+    this.show(s);
+    this.sendProfile(s);
+    void this.sendBoards(s);
+    if (account) void bloxity.ownedRibbons(account.userId).then((r) => r && s.epoch === epoch && (s.profile.ribbons = [...new Set([...s.profile.ribbons, ...r])]));
   }
-
-  // KNOWN HOLE, closed in Phase 8: the Bloxity user id is taken from the client, so a forged id
-  // would open somebody else's save. Verify the token with /v1/auth/game-token/verify and use only
-  // the returned account before this server is deployed. (Guest ids are dropped, GUEST_ID_PREFIX.)
-  // Called from both onJoin and `identify`; answers with progress / noProgress / serverError.
-  private setUserId(client: Client, p: PlayerState, raw: string) {
-    let userId = raw.slice(0, 128);
-    // Guests (client-made `guest-...` ids) get no identity: nothing is loaded or saved for them.
-    if (userId.startsWith(GUEST_ID_PREFIX)) userId = "";
-    const prev = this.userIds.get(client.sessionId) || "";
-    // No change (e.g. a username-only identify) -- but the very first call must still answer.
-    if (userId === prev && this.identified.has(client.sessionId)) return;
-    this.identified.add(client.sessionId);
-    this.progress.delete(client.sessionId); // no rewards until the new identity's save is read
-    this.spinStates.delete(client.sessionId); // nor spins
-    p.signedIn = !!userId;
-
-    if (userId) {
-      // Evict any OTHER live session already claiming this account, so one account never has
-      // two racing Mongo writers (a crashed tab lingers up to RECONNECT_SECONDS via
-      // allowReconnection in onLeave).
-      for (const [sid, uid] of this.userIds) {
-        if (sid === client.sessionId || uid !== userId) continue;
-        this.forgetSession(sid);
-        const stale = this.clients.find((c) => c.sessionId === sid);
-        if (stale) {
-          try {
-            stale.leave(CloseCode.CONSENTED);
-          } catch {
-            // Already gone -- nothing to clean up.
-          }
-        }
+  // One account, one live session in this room.
+  private evictOthers(s: Seat, userId: string) {
+    for (const [id, o] of this.seats) {
+      if (o === s || o.account?.userId !== userId) continue;
+      if (o.fight) {
+        o.fight.quit(o.fight.corner(id));
+        this.finish(o.fight);
       }
-      this.userIds.set(client.sessionId, userId);
-    } else {
-      // No identity: stop persisting for this connection.
-      this.userIds.delete(client.sessionId);
-    }
-
-    void this.loadProgress(client, userId, p);
-  }
-
-  // Sends the saved doc to just this client so it can hydrate its state ("progress"), or
-  // "noProgress" when there is nothing to load (new account, guest, or Mongo unset). A failed read
-  // sends "serverError" and keeps rewards off, so a save that could not be read is never overwritten.
-  private async loadProgress(client: Client, userId: string, p: PlayerState) {
-    const players = getPlayers();
-    let doc: PlayerDoc | null = null;
-    if (userId && players) {
+      o.epoch++;
+      this.forget(id);
       try {
-        doc = await players.findOne({ _id: userId });
-      } catch (err) {
-        console.warn("[GymRoom] loadProgress failed", err);
-        client.send("serverError", {});
-        return;
+        o.client.send("replaced", {});
+        o.client.leave();
+      } catch {
+        // Already gone.
       }
     }
-    // The player may have left, or switched identity again, while the read was in flight.
-    if (this.state.players.get(client.sessionId) !== p || (this.userIds.get(client.sessionId) ?? "") !== userId) return;
+  }
+  private show(s: Seat) {
+    s.p.level = levelOf(s.profile.xp).level;
+    s.p.wins = s.profile.wins;
+    s.p.losses = s.profile.losses;
+    s.p.gear = GEAR_ORDER.map((k) => s.profile.gear[k]).join(",");
+  }
+  private sendProfile(s: Seat) {
+    s.client.send("profile", { profile: s.profile, saved: !!s.account });
+  }
+  private async sendBoards(s: Seat) {
+    const [boards, ranks] = await Promise.all([topBoards(), ranksOf(s.account?.userId ?? "")]);
+    if (this.seats.has(s.client.sessionId)) s.client.send("leaderboard", { boards, ranks });
+  }
 
-    const progress = readProgress(doc);
-    this.progress.set(client.sessionId, progress);
+  // Refuses floods: every request costs something, and the budget refills slowly.
+  private spend(s: Seat, cost = 1) {
     const now = Date.now();
-    const spin = spinStateFrom(doc, now);
-    this.spinStates.set(client.sessionId, spin);
-    if (!doc) client.send("noProgress", { serverTime: now });
-    else client.send("progress", { ...progress, serverTime: now });
-    client.send("spins", this.spinView(spin, now));
+    s.tokens = Math.min(30, s.tokens + ((now - s.tokensAt) / 1000) * 6);
+    s.tokensAt = now;
+    if (s.tokens < cost) return false;
+    s.tokens -= cost;
+    return true;
+  }
 
-    // Daily Reward: today's day unlocks on join (server clock), then the client gets the calendar.
-    const daily = readDaily(doc);
-    this.dailies.set(client.sessionId, daily);
-    if (rollDaily(daily)) await this.saveDaily(client.sessionId, daily);
-    if (this.dailies.get(client.sessionId) === daily) client.send("daily", dailyView(daily));
-    void this.sendLeaderboard(client);
+  // The only way a profile changes: on a copy, saved first, then adopted. Changes queue up, so two
+  // quick clicks can never both spend the same Cash.
+  private change<T extends { ok: boolean }>(client: Client, fn: (p: Profile, now: number) => T): Promise<T | { ok: false; reason: string }> {
+    const s = this.seats.get(client.sessionId);
+    if (!s?.loaded) return Promise.resolve({ ok: false, reason: "loading" });
+    if (!this.spend(s)) return Promise.resolve({ ok: false, reason: "slow" });
+    return this.apply(s, fn);
+  }
+  private apply<T extends { ok: boolean }>(s: Seat, fn: (p: Profile, now: number) => T): Promise<T | { ok: false; reason: string }> {
+    const epoch = s.epoch;
+    const run = s.job.then(async () => {
+      if (s.epoch !== epoch || !s.loaded) return { ok: false as const, reason: "loading" };
+      const draft: Profile = structuredClone(s.profile);
+      const res = fn(draft, Date.now());
+      if (!res.ok) return res;
+      if (!(await saveProfile(s.account?.userId ?? "", s.p.username, draft))) {
+        // Another server saved this account meanwhile (or the database is down): take its copy.
+        try {
+          const fresh = await loadProfile(s.account!.userId);
+          if (s.epoch === epoch) s.profile = fresh.profile;
+          this.sendProfile(s);
+        } catch {
+          // Keep the copy we have; nothing was spent or paid.
+        }
+        return { ok: false as const, reason: "save" };
+      }
+      if (s.epoch !== epoch) return res;
+      s.profile = draft;
+      this.show(s);
+      this.sendProfile(s);
+      return res;
+    });
+    s.job = run.catch(() => {});
+    return run;
+  }
+
+  // Pays a finished fight.
+  private async settle(s: Seat, state: FightState, me: number, mode: "career" | "online", foeStep = -1): Promise<unknown> {
+    let settled: Settled | null = null;
+    let ribbons: string[] = [];
+    const save = () => this.apply(s, (p, now) => {
+      settled = settleFight(p, state, me, { mode, foeStep, now, mult: bloxity.multipliers() });
+      ribbons = ribbonsFor(p, state, me, settled);
+      p.ribbons.push(...ribbons);
+      return { ok: true };
+    });
+    let res = await save();
+    if (!res.ok && (res as { reason: string }).reason === "save") res = await save(); // once more on the fresh copy
+    if (!res.ok || !settled) return res;
+    const done = settled as Settled;
+    s.rewardable = done.cash > 0 ? { cash: done.cash, at: Date.now() } : null;
+    if (s.account) {
+      if (ribbons.length) void bloxity.awardRibbons(s.account.userId, ribbons);
+      if (mode === "online") void bloxity.reportFight(s.account.userId, s.profile, done, state);
+    }
+    return { ok: true, res: done, ribbons, profile: s.profile };
+  }
+
+  // --- Matchmaking inside the room --------------------------------------------------------------
+  private unqueueFor(s: Seat, busy: string) {
+    if (s.queuedAt) return; // still looking while fighting a bot
+    s.p.busy = busy;
+  }
+  private pair() {
+    const waiting = [...this.seats.values()].filter((s) => s.queuedAt && !s.fight && !s.bot && s.loaded).sort((a, b) => a.queuedAt - b.queuedAt);
+    while (waiting.length > 1) this.start(waiting.shift()!, waiting.shift()!);
+  }
+  private accept(s: Seat, from: string) {
+    this.challenges.delete(from);
+    const o = this.seats.get(from);
+    if (!o || o.fight || s.fight || !o.loaded || !s.loaded) return { ok: false, reason: "gone" };
+    this.start(o, s);
+    return { ok: true };
+  }
+  private start(a: Seat, b: Seat) {
+    const id = `f${nextFight++}`;
+    const f = new LiveFight(id, [a.client.sessionId, b.client.sessionId], [modsFor(a.profile.up, true), modsFor(b.profile.up, true)], Date.now());
+    this.fights.set(id, f);
+    for (const s of [a, b]) {
+      s.fight = f;
+      s.queuedAt = 0;
+      s.bot = null;
+      s.watching = "";
+      s.p.busy = id;
+      s.p.emote = "";
+      this.challenges.delete(s.client.sessionId);
+    }
+    this.state.fights.set(id, new FightInfo());
+    const info = this.state.fights.get(id)!;
+    info.a = a.client.sessionId;
+    info.b = b.client.sessionId;
+    const intro = this.introduce(f);
+    a.client.send("matched", { ...intro, corner: 0 });
+    b.client.send("matched", { ...intro, corner: 1 });
+  }
+  private introduce(f: LiveFight) {
+    return { fight: f.id, seats: f.seats, mods: f.state.f.map((x) => x.mods), started: f.started };
+  }
+  private opponent(s: Seat) {
+    const f = s.fight;
+    return f ? this.seats.get(f.seats[1 - f.corner(s.client.sessionId)]) : undefined;
+  }
+  private vote(client: Client, what: "ready" | "skip") {
+    const s = this.seats.get(client.sessionId);
+    const f = s?.fight;
+    if (!s || !f || f.started) return;
+    f[what][f.corner(client.sessionId)] = true;
+    if (what === "skip" && f.skip[0] && f.skip[1]) for (const id of f.seats) this.seats.get(id)?.client.send("skipped", {});
+    else if (what === "skip") this.opponent(s)?.client.send("wantsSkip", { name: s.p.username });
+  }
+
+  // --- Time --------------------------------------------------------------------------------------
+  private tick(dt: number) {
+    const now = Date.now();
+    for (const f of this.fights.values()) {
+      const snap = f.update(dt, now);
+      if (snap) {
+        // Only the two fighters and whoever is watching get a fight in detail.
+        for (const s of this.seats.values()) if (s.fight === f || s.watching === f.id) s.client.send("snap", snap);
+      }
+      if (f.over) this.finish(f);
+    }
+  }
+  private second() {
+    const now = Date.now();
+    for (const f of this.fights.values()) {
+      const info = this.state.fights.get(f.id);
+      if (!info) continue;
+      info.round = f.state.round;
+      info.clock = Math.ceil(f.state.clock / 30);
+      info.hpA = Math.round(Math.min(...f.state.f[0].hp));
+      info.hpB = Math.round(Math.min(...f.state.f[1].hp));
+      for (const c of [0, 1]) if (f.away[c]) this.seats.get(f.seats[1 - c])?.client.send("away", { seconds: f.secondsLeft(c, now) });
+    }
+    for (const [from, c] of this.challenges) if (c.until < now) this.challenges.delete(from);
+    for (const s of this.seats.values()) {
+      if (s.queuedAt && !s.offered && !s.fight && !s.bot && now - s.queuedAt > QUEUE_BOT_SECONDS * 1000) {
+        s.offered = true;
+        s.client.send("offerBot", {});
+      }
+    }
+    this.pair();
+  }
+  private finish(f: LiveFight) {
+    if (!this.fights.delete(f.id)) return;
+    this.state.fights.delete(f.id);
+    const until = Date.now() + 60_000;
+    f.seats.forEach((id, me) => {
+      const s = this.seats.get(id);
+      if (!s || s.fight !== f) return;
+      s.fight = null;
+      if (s.p.busy === f.id) s.p.busy = "";
+      if (!f.forfeited) this.rematches.set(id, { with: f.seats[1 - me], until });
+      else this.rematches.delete(id);
+      // The final state goes out at once; the reward follows when it is safely stored.
+      s.client.send("over", { fight: f.id, state: f.state });
+      void this.settle(s, f.state, me, "online").then((r) => this.seats.has(id) && s.client.send("reward", r));
+    });
+    for (const s of this.seats.values()) {
+      if (s.watching !== f.id) continue;
+      s.watching = "";
+      s.client.send("over", { fight: f.id, state: f.state });
+    }
+  }
+
+  // --- Videos ---------------------------------------------------------------------------------------
+  private async video(client: Client, m: { token?: unknown }) {
+    const s = this.seats.get(client.sessionId);
+    if (!s?.loaded || !this.spend(s, 3)) return { ok: false, reason: "loading" };
+    const checked = await bloxity.verifyReward(m?.token);
+    // The token itself says who watched and what for; what the client claims is ignored.
+    if (!checked || (s.account && checked.userId !== s.account.userId)) return { ok: false, reason: "denied" };
+    const { placement } = checked;
+    if (placement === "revive") {
+      // The fight is gone already: the watched video counts for the next one.
+      if (!s.bot || s.bot.revives) {
+        s.spareRevive = true;
+        return { ok: false, reason: "later" };
+      }
+      s.bot.revives = 1;
+      return { ok: true, revive: true };
+    }
+    if (placement === "double-cash") {
+      const r = s.rewardable;
+      if (!r || Date.now() - r.at > 10 * 60_000) return { ok: false, reason: "none" };
+      s.rewardable = null;
+      const res = await this.apply(s, (p, now) => ({ ok: true, got: give(p, { cash: r.cash }, now) }));
+      if (!res.ok) s.rewardable = r;
+      return res;
+    }
+    if (placement === "extra-spin") {
+      return this.apply(s, (p, now) => {
+        const day = Math.floor(now / 86_400_000);
+        if (p.videos.spinDay === day) return { ok: false, reason: "none" };
+        p.videos.spinDay = day;
+        p.spins++;
+        return { ok: true, spin: true };
+      });
+    }
+    const it = bloxity.videoItem(placement);
+    if (!it) return { ok: false, reason: "unknown" };
+    return this.apply(s, (p, now) => {
+      const n = (p.videos[it.id] ?? 0) + 1;
+      if (it.kind === "permanent" && it.give.item && p.owned.includes(it.give.item)) return { ok: false, reason: "owned" };
+      if (n < it.videos) {
+        p.videos[it.id] = n;
+        return { ok: true, id: it.id, progress: n };
+      }
+      p.videos[it.id] = 0;
+      return { ok: true, id: it.id, done: true, got: give(p, it.give, now) };
+    });
   }
 }
