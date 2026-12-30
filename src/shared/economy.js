@@ -121,6 +121,10 @@ export const CHALLENGES = [
   { id: 'legs10', text: 'Land 10 leg kicks', stat: 'legs', goal: 10, cash: 200 },
   { id: 'fight3', text: 'Finish 3 fights', stat: 'fights', goal: 3, cash: 200 },
   { id: 'combo4', text: 'Land a 4 hit combo', stat: 'combo4', goal: 1, cash: 250 },
+  { id: 'slip3', text: 'Dodge 3 strikes', stat: 'slips', goal: 3, cash: 250 },
+  { id: 'power3', text: 'Land 3 power strikes', stat: 'heavies', goal: 3, cash: 250 },
+  { id: 'cage2', text: 'Slam someone into the cage twice', stat: 'walls', goal: 2, cash: 250 },
+  { id: 'rage1', text: 'Use a rage strike', stat: 'rages', goal: 1, cash: 200 },
 ]
 export const challengesOf = (day) => [0, 1, 2].map((i) => CHALLENGES[(day * 3 + i * 4 + (day % 5)) % CHALLENGES.length]).filter((c, i, a) => a.indexOf(c) === i)
 export const CRATE_PRICE = 650
@@ -352,7 +356,7 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
     p.step++
     advanced = true
   }
-  const today = { landed: s.landed, wins: won ? 1 : 0, kos: ko ? 1 : 0, perfect: s.perfect, counters: s.counters, body: s.zones[1], legs: s.zones[2], fights: quit ? 0 : 1, combo4: s.best >= 4 ? 1 : 0 }
+  const today = { landed: s.landed, wins: won ? 1 : 0, kos: ko ? 1 : 0, perfect: s.perfect, counters: s.counters, body: s.zones[1], legs: s.zones[2], fights: quit ? 0 : 1, combo4: s.best >= 4 ? 1 : 0, slips: s.slips ?? 0, heavies: s.heavies ?? 0, walls: s.walls ?? 0, rages: s.rages ?? 0 }
   for (const c of challengesOf(p.challengeDay)) p.challenge[c.id] = Math.min(c.goal, (p.challenge[c.id] ?? 0) + today[c.stat])
   return { won, draw, ko, method: r.method, cash, xp, lines, before, after, levels, advanced, belt, seconds: Math.round(r.total / TICK_RATE) }
 }

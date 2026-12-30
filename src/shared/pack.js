@@ -4,8 +4,8 @@ import { NO_MODS } from './sim.js'
 
 const PHASES = ['ready', 'fight', 'count', 'break', 'over']
 const MILLI = ['x', 'z', 'vx', 'vz', 'kx', 'kz', 'fx', 'fz', 'slow', 'power']
-const CENTI = ['sta', 'guard']
-const WHOLE = ['st', 't', 'dur', 'move', 'hit', 'atk', 'zone', 'blockT', 'sinceBlock', 'perfectOk', 'held', 'hitAt', 'link', 'linkT', 'rest', 'chain', 'guardT', 'staT', 'buf', 'bufT', 'buf2', 'buf2T', 'combo', 'comboT', 'rocked', 'rockedOnce', 'kd', 'up', 'safe']
+const CENTI = ['sta', 'guard', 'rage']
+const WHOLE = ['st', 't', 'dur', 'move', 'hit', 'atk', 'zone', 'blockT', 'sinceBlock', 'perfectOk', 'held', 'hitAt', 'link', 'linkT', 'rest', 'chain', 'charge', 'heavy', 'dodgeT', 'slip', 'walled', 'guardT', 'staT', 'buf', 'bufT', 'buf2', 'buf2T', 'combo', 'comboT', 'rocked', 'rockedOnce', 'kd', 'up', 'safe']
 const r = Math.round
 
 export function packState(s) {

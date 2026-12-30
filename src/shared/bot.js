@@ -1,17 +1,21 @@
 // Computer fighters. A bot sees the same state a player sees (late, by its reaction time), and
 // answers with the same inputs under the same rules: it gets no hidden damage or health.
 // Same restrictions as sim.js: deterministic, no trigonometry, no Math.random.
-import { BODY_KICK, CROSS, HEAD, HEAD_KICK, JAB, LEG_KICK, MOVES, RULES } from './moves.js'
-import { ATTACK, BLOCK, DOWN, HURT, IDLE, packInput } from './sim.js'
+import { BODY_KICK, CROSS, DODGE, HEAD, HEAD_KICK, JAB, LEG_KICK, MOVES, RAGE, RULES } from './moves.js'
+import { ATTACK, BLOCK, DODGING, DOWN, HURT, IDLE, packInput } from './sim.js'
 
 const { sqrt, floor } = Math
+
+// Habits a player can learn to read: a bot plants its feet before it attacks and stands open for a
+// moment after a combo. Both get shorter with its level. Power strikes glow for everybody.
+const POWER = 20 // added to a strike in a plan: hold it
 
 // range: preferred distance; aggression 0..1; block / counter 0..1; combos: weighted by order.
 export const STYLES = {
   pressure: { name: 'Pressure fighter', range: 1.6, aggression: 0.85, block: 0.45, counter: 0.3, circle: 0.35, combos: [[JAB, CROSS], [JAB, JAB, CROSS], [CROSS, BODY_KICK], [JAB, CROSS, LEG_KICK], [JAB]] },
   counter: { name: 'Counter-puncher', range: 2, aggression: 0.35, block: 0.7, counter: 0.9, circle: 0.7, combos: [[JAB], [CROSS], [JAB, CROSS], [CROSS, HEAD_KICK]] },
-  kicker: { name: 'Kicker', range: 1.92, aggression: 0.7, block: 0.6, counter: 0.5, circle: 0.55, combos: [[LEG_KICK, CROSS, HEAD_KICK], [JAB, CROSS, HEAD_KICK], [LEG_KICK, BODY_KICK], [JAB, BODY_KICK], [HEAD_KICK]] },
-  defender: { name: 'Defender', range: 2.1, aggression: 0.3, block: 0.9, counter: 0.6, circle: 0.6, combos: [[JAB], [JAB, CROSS], [LEG_KICK], [BODY_KICK]] },
+  kicker: { name: 'Kicker', range: 1.8, aggression: 0.8, block: 0.75, counter: 0.7, circle: 0.55, combos: [[LEG_KICK, CROSS, HEAD_KICK], [JAB, CROSS, HEAD_KICK], [LEG_KICK, BODY_KICK], [JAB, BODY_KICK], [HEAD_KICK]] },
+  defender: { name: 'Defender', range: 1.95, aggression: 0.5, block: 0.8, counter: 0.9, circle: 0.6, combos: [[JAB, CROSS], [JAB, CROSS, BODY_KICK], [LEG_KICK, CROSS], [JAB, CROSS, HEAD_KICK], [JAB]] },
 }
 
 // level 0 (first opponent) .. 1 (champion of the last class)
@@ -21,6 +25,8 @@ export function createBot({ style = 'pressure', level = 0.3, seed = 7 } = {}) {
     react: floor(13 - 9 * level + 0.5), // ticks before it answers what it sees
     plan: [], planT: 0, wait: 30,
     guard: 0, guardT: 0, seen: -1,
+    warned: -1, // the power strike already answered
+    tell: 0, open: 0, hold: 0, blocked: 0, // planted, open, holding a power strike, guard seen lately
     circle: 1, circleT: 0, feint: 0, tap: 0,
   }
 }
@@ -54,11 +60,21 @@ export function think(b, s, me) {
   const dz = o.z - f.z
   const d = sqrt(dx * dx + dz * dz)
   const tired = f.sta < 28
+  b.blocked = o.st === BLOCK ? (b.blocked < 60 ? b.blocked + 1 : 60) : b.blocked > 0 ? b.blocked - 0.5 : 0
+  if (b.hold > 0) {
+    b.hold = f.st === ATTACK ? b.hold - 1 : 0
+    return packInput(0, 0, 0, 0, 1)
+  }
 
   // --- Defence: answer a strike it has had time to see, or guess when under fire ---
   if (o.st === ATTACK && b.seen !== o.atk && o.t >= b.react - 6 * b.level && d < MOVES[o.move].range + 0.35) {
     b.seen = o.atk
     const m = MOVES[o.move]
+    // Quick feet instead of a guard: the better the fighter, the more often.
+    if (random(b) < b.level * (0.1 + 0.22 * S.circle) && f.sta > 40 && f.dodgeT === 0 && !b.plan.length) {
+      const side = random(b) < 0.5 ? -1 : 1
+      return packInput((-dz / d) * side, (dx / d) * side, 0, DODGE)
+    }
     if (random(b) < S.block * (0.35 + 0.6 * b.level) && !b.plan.length) {
       const right = m.zone === HEAD ? 1 : 2
       b.guard = random(b) < 0.2 - 0.17 * b.level ? 3 - right : right // sometimes the wrong guard
@@ -71,14 +87,43 @@ export function think(b, s, me) {
     b.plan = []
   }
 
+  // A strike being held is slow: jab first, or get out of the way.
+  if (o.st === ATTACK && o.charge > 0 && b.warned !== o.atk && o.charge >= 2 + floor(9 * (1 - b.level)) && f.st !== HURT && d < 2.4) {
+    b.warned = o.atk
+    if (random(b) < 0.3 + 0.65 * b.level) {
+      b.plan = []
+      b.tell = b.open = b.guardT = 0
+      if (d < 1.9 && random(b) < 0.65) {
+        b.plan = b.level > 0.35 ? [CROSS] : []
+        b.planT = 6
+        return packInput(0, 0, 0, JAB)
+      }
+      const side = random(b) < 0.5 ? -1 : 1
+      return packInput((-dz / d) * side, (dx / d) * side, 0, DODGE)
+    }
+  }
   // --- Offence ---
+  if (f.rage >= RULES.rageMax && d < 1.9 && f.st !== HURT && random(b) < (o.st === HURT ? 0.25 : 0.02)) {
+    b.plan = []
+    return packInput(0, 0, 0, RAGE)
+  }
+  if (b.tell > 0) {
+    if (f.st === HURT) b.tell = 0
+    else if (--b.tell > 0) return packInput(0, 0)
+  }
   if (b.plan.length) {
     if (--b.planT <= 0) {
-      const next = b.plan.shift()
+      const power = b.plan[0] > POWER
+      const next = b.plan.shift() - (power ? POWER : 0)
       b.planT = MOVES[next].windup + MOVES[next].active + 1
+      if (power) b.hold = MOVES[next].windup + RULES.chargeMin + 2 + floor(random(b) * 5)
+      if (!b.plan.length) b.open = MOVES[next].windup + MOVES[next].active + 4 + floor(20 * (1 - b.level) * (1 - b.level))
       if (!b.plan.length) b.wait = floor((10 + random(b) * 50) * (1.5 - S.aggression) * (1.35 - 0.6 * b.level)) + (tired ? 35 : 0)
-      return packInput(0, 0, 0, next)
+      return packInput(0, 0, 0, next, power ? 1 : 0)
     }
+  } else if (b.open > 0 && f.st !== HURT && b.guardT <= 0) {
+    b.open--
+    return packInput(0, 0)
   } else if (b.guardT > 0) {
     b.guardT--
     // A good fighter drops the guard to punish a strike that has already failed.
@@ -86,6 +131,11 @@ export function think(b, s, me) {
     else return walk(f, o, tired ? -0.5 : 0, 0, b.guard)
   } else {
     b.wait--
+    if (f.slip > 0 && d < 2 && f.st !== DODGING && random(b) < 0.15 + 0.5 * b.level) {
+      b.plan = [CROSS]
+      b.planT = 0
+      return packInput(0, 0)
+    }
     const open = (o.st === ATTACK && o.hit === 2) || (o.st === HURT && o.dur - o.t > 5)
     if (open && d < 1.74 && random(b) < S.counter * (0.08 + 0.35 * b.level)) {
       b.plan = b.level > 0.5 && random(b) < 0.4 ? [CROSS, JAB, CROSS] : [CROSS]
@@ -98,7 +148,10 @@ export function think(b, s, me) {
       if (d < reach) {
         const combo = S.combos[floor(random(b) * S.combos.length)]
         b.plan = combo.slice(0, random(b) < 0.45 + 0.5 * b.level ? combo.length : 1)
+        // Somebody who hides behind their guard gets a power strike; now and then others do too.
+        if (random(b) < 0.07 + b.blocked / 90) b.plan = [POWER + (random(b) < 0.6 ? CROSS : BODY_KICK)]
         b.planT = 0
+        b.tell = 2 + floor(9 * (1 - b.level) * (1 - b.level))
         return packInput(0, 0)
       }
     }

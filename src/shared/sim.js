@@ -6,7 +6,7 @@
 //  - only + - * / and Math.sqrt/min/max/floor/abs. Math.sin, atan2, hypot, exp and pow may differ
 //    between browsers, so directions are unit vectors and never angles.
 //  - state is plain JSON data.
-import { BODY, HEAD, LEGS, MOVES, RESET, REVIVE, RULES, TICK_RATE } from './moves.js'
+import { BODY, CROSS, DODGE, HEAD, LEGS, MOVES, OVERHAND, RAGE, RAGE_STRIKE, RESET, REVIVE, RULES, TICK_RATE, UPPERCUT } from './moves.js'
 
 const DT = 1 / TICK_RATE
 const { min, max, sqrt } = Math
@@ -19,23 +19,26 @@ export const HURT = 3 // staggered, guard broken or stunned by a perfect block
 export const DOWN = 4
 export const RISING = 5
 export const OUT = 6
+export const DODGING = 7
 
 // --- Inputs ------------------------------------------------------------------------------
-// One integer per tick: move x / z in -8..8 (world axes), block 0 none 1 head 2 body, press code.
-export function packInput(mx, mz, block = 0, press = 0) {
+// One integer per tick: move x / z in -8..8 (world axes), block 0 none 1 head 2 body, press code,
+// hold: the button of the last strike is still down.
+export function packInput(mx, mz, block = 0, press = 0, hold = 0) {
   const q = (v) => max(0, min(16, Math.round(v * 8) + 8))
-  return q(mx) | (q(mz) << 5) | (block << 10) | (press << 12)
+  return q(mx) | (q(mz) << 5) | (block << 10) | (press << 12) | (hold ? 1 << 16 : 0)
 }
 export const NO_INPUT = packInput(0, 0)
 const inMoveX = (n) => ((n & 31) - 8) / 8
 const inMoveZ = (n) => (((n >> 5) & 31) - 8) / 8
 export const inBlock = (n) => (n >> 10) & 3
-export const inPress = (n) => (n >> 12) & 7
-export const withoutPress = (n) => n & 0xfff
+export const inPress = (n) => (n >> 12) & 15
+export const inHold = (n) => (n >> 16) & 1
+export const withoutPress = (n) => n & ~(15 << 12)
 // Anything from the network becomes a legal input.
 export function cleanInput(n) {
-  if (!Number.isInteger(n) || n < 0 || n > 0x7fff) return NO_INPUT
-  if ((n & 31) > 16 || ((n >> 5) & 31) > 16 || inBlock(n) === 3) return NO_INPUT
+  if (!Number.isInteger(n) || n < 0 || n > 0x1ffff) return NO_INPUT
+  if (inPress(n) > RAGE || (n & 31) > 16 || ((n >> 5) & 31) > 16 || inBlock(n) === 3) return NO_INPUT
   return n
 }
 
@@ -51,6 +54,10 @@ function newFighter(side, mods) {
     st: IDLE, t: 0, dur: 0,
     move: 0, slow: 1, power: 1, hit: 0, atk: 0, // current strike; atk counts strikes started
     hitAt: 0, link: 0, linkT: 0, rest: 0, // strings: tick of contact, strikes so far, time left to add one, forced pause
+    charge: 0, heavy: 0, // ticks held, and whether it became a power strike
+    dodgeT: 0, slip: 0, // ticks to the next dodge, and left to counter after one
+    walled: 0, // already slammed into the fence in this combo
+    rage: 0,
     chain: 0, // hits taken in a row without a free moment
     // held: guard button last tick; blockT: ticks since it was pressed; sinceBlock: since it was let go
     zone: 0, held: 0, blockT: 99, sinceBlock: 99, perfectOk: 0, guard: RULES.guardMax, guardT: 0,
@@ -62,7 +69,7 @@ function newFighter(side, mods) {
     kd: 0, up: 0, safe: 0, // safe: ticks in which nothing can hurt them (after a revive)
     grace: 0, pend: null, // lag compensation, see `contact`
     mods: { ...NO_MODS, ...mods },
-    s: { thrown: 0, landed: 0, dmg: 0, taken: 0, kd: 0, counters: 0, perfect: 0, blocked: 0, rocked: 0, best: 0, zones: [0, 0, 0] },
+    s: { thrown: 0, landed: 0, dmg: 0, taken: 0, kd: 0, counters: 0, perfect: 0, blocked: 0, rocked: 0, best: 0, slips: 0, breaks: 0, heavies: 0, walls: 0, rages: 0, zones: [0, 0, 0] },
     r: { thrown: 0, landed: 0, dmg: 0, kd: 0 }, // this round, for the judges
   }
 }
@@ -106,7 +113,7 @@ function toCorner(f, side) {
   f.fx = -side
   f.fz = 0
   forget(f)
-  f.link = f.linkT = f.rest = f.chain = 0
+  f.link = f.linkT = f.rest = f.chain = f.charge = f.heavy = f.dodgeT = f.slip = f.walled = 0
   f.pend = null
 }
 
@@ -149,7 +156,7 @@ export function step(s, inA, inB) {
   }
   for (let i = 0; i < 2; i++) control(s, i, ins[i], ev)
   for (let i = 0; i < 2; i++) strike(s, i, ev)
-  move(s, ins)
+  move(s, ins, ev)
 
   if (s.phase === 'count') countDown(s, ev)
   else if (s.phase === 'fight' && --s.clock <= 0) endRound(s, ev)
@@ -169,7 +176,7 @@ function listen(f, input) {
     if (f.st === HURT) forget(f) // changed their mind: guard instead of the strike asked for before
   } else if (want && want !== f.held) f.perfectOk = 0
   f.held = want
-  if (press >= 1 && press <= 5) {
+  if ((press >= 1 && press <= 5) || (press === DODGE && f.sta >= RULES.dodgeCost) || (press === RAGE && f.rage >= RULES.rageMax)) {
     if (f.bufT > 0) {
       f.buf2 = press
       f.buf2T = RULES.buffer
@@ -194,32 +201,51 @@ function control(s, i, input, ev) {
 
   if (f.linkT > 0) f.linkT--
   if (f.rest > 0) f.rest--
+  if (f.dodgeT > 0) f.dodgeT--
+  if (f.slip > 0) f.slip--
   f.blockT = min(99, f.blockT + 1)
   f.sinceBlock = inBlock(input) ? 0 : min(99, f.sinceBlock + 1)
 
-  // Presses fade, except while stunned: the strike asked for comes out when the stun ends.
-  if (f.st !== HURT) {
+  // Presses fade, except while stunned (the strike asked for comes out when the stun ends) and while
+  // the own strike is still on its way: what follows a slow kick waits for it.
+  if (f.st !== HURT && !(f.st === ATTACK && f.hit === 0)) {
     if (f.buf2T > 0) f.buf2T--
     if (f.bufT > 0 && --f.bufT === 0) nextPress(f)
   }
 
-  if ((f.st === HURT || f.st === RISING) && f.t >= f.dur) setState(f, IDLE)
+  if ((f.st === HURT || f.st === RISING || f.st === DODGING) && f.t >= f.dur) setState(f, IDLE)
+  if (f.st !== HURT) f.walled = 0
+  else f.charge = f.heavy = 0
   if (s.phase !== 'fight') forget(f) // no strikes at a downed fighter
 
   if (f.st === ATTACK) {
     const m = MOVES[f.move]
-    const end = Math.ceil(m.windup * f.slow) + m.active + Math.ceil((f.hit === 2 ? m.whiff : m.recovery) * f.slow)
+    const w = Math.ceil(m.windup * f.slow)
+    if (m.charge && f.t === w && !f.heavy) {
+      if (inHold(input) && f.charge < RULES.chargeMax) {
+        // Wound up and waiting. It keeps facing the opponent, but does not come closer.
+        f.t = w - 1
+        if (++f.charge === RULES.chargeMin) ev.push({ k: 'charge', i, m: f.move, id: f.atk })
+      } else if (f.charge >= RULES.chargeMin) {
+        f.heavy = 1
+        f.t = max(0, w - RULES.heavyDelay)
+        f.power = max(f.power, 0.75)
+        f.sta = max(0, f.sta - RULES.heavyStamina)
+        ev.push({ k: 'power', i, m: f.move, id: f.atk })
+      }
+    }
+    const end = w + m.active + Math.ceil((f.hit === 2 ? m.whiff : m.recovery) * f.slow)
     // A strike that reached its target can flow into the next one or back to the guard.
     if (f.hit === 1 && f.t >= f.hitAt + RULES.cancel) {
-      if (f.bufT > 0 && f.rest === 0) startStrike(f, ev, i)
-      else if (inBlock(input) && f.bufT === 0) setState(f, IDLE)
+      if (!act(s, i, input, ev) && inBlock(input) && f.bufT === 0) setState(f, IDLE)
     }
     if (f.st === ATTACK && f.t >= end) setState(f, IDLE)
   }
+  if (f.st === DODGING && f.t >= RULES.dodgeCancel && f.buf !== DODGE) act(s, i, input, ev)
   const want = inBlock(input)
   if (f.st === IDLE || f.st === BLOCK) {
-    if (f.bufT > 0 && f.rest === 0) startStrike(f, ev, i)
-    else if (want) {
+    if (act(s, i, input, ev)) return
+    if (want) {
       if (f.st !== BLOCK) setState(f, BLOCK)
       f.zone = want
     } else if (f.st === BLOCK) setState(f, IDLE)
@@ -232,10 +258,73 @@ const nextPress = (f) => {
   f.buf2 = f.buf2T = 0
 }
 
-function startStrike(f, ev, i) {
-  const m = MOVES[f.buf]
+// Starts what was asked for, if it can start now.
+function act(s, i, input, ev) {
+  const f = s.f[i]
+  if (f.bufT <= 0) return false
+  if (f.buf === DODGE) {
+    if (f.dodgeT > 0 || f.sta < RULES.dodgeCost) return false
+    startDodge(s, i, input, ev)
+    return true
+  }
+  if (f.rest > 0) return false
+  if (f.buf === RAGE && f.rage < RULES.rageMax) {
+    nextPress(f)
+    return false
+  }
+  startStrike(s, i, input, ev)
+  return true
+}
+
+function startDodge(s, i, input, ev) {
+  const f = s.f[i]
+  nextPress(f)
+  let x = inMoveX(input)
+  let z = inMoveZ(input)
+  const d = sqrt(x * x + z * z)
+  if (d < 0.3) {
+    x = -f.fx
+    z = -f.fz
+  } else {
+    x /= d
+    z /= d
+  }
+  const speed = RULES.dodgeSpeed * (0.7 + 0.3 * (f.hp[LEGS] / 100)) * (f.rocked > 0 ? 0.75 : 1)
+  f.vx = x * speed
+  f.vz = z * speed
+  f.sta -= RULES.dodgeCost
+  f.staT = RULES.staminaDelay
+  f.dodgeT = RULES.dodgeWait
+  f.charge = f.heavy = 0
+  f.atk++
+  setState(f, DODGING, RULES.dodgeTicks)
+  ev.push({ k: 'dodge', i, id: f.atk, x, z })
+}
+const slips = (o) => o.st === DODGING && o.t <= RULES.dodgeSafe
+
+// Only fighting fills it, and a little faster for whoever is well behind.
+function addRage(s, i, n) {
+  const f = s.f[i]
+  const o = s.f[1 - i]
+  const behind = o.hp[0] + o.hp[1] + o.hp[2] - f.hp[0] - f.hp[1] - f.hp[2] > RULES.rageGap
+  f.rage = min(RULES.rageMax, f.rage + n * (behind ? RULES.rageBehind : 1))
+}
+
+// Which move a button gives right now.
+function moveFor(f, input) {
+  if (f.buf === RAGE) return RAGE_STRIKE
+  if (f.buf !== CROSS) return f.buf
+  const along = inMoveX(input) * f.fx + inMoveZ(input) * f.fz
+  return along > 0.6 ? OVERHAND : along < -0.6 ? UPPERCUT : CROSS
+}
+
+function startStrike(s, i, input, ev) {
+  const f = s.f[i]
+  const id = moveFor(f, input)
+  const m = MOVES[id]
   const tired = f.sta < RULES.tired ? 1 - f.sta / RULES.tired : 0
-  f.move = f.buf
+  f.move = id
+  f.charge = f.heavy = 0
   nextPress(f)
   if (f.bufT > 0) f.bufT = RULES.buffer // its turn comes only now, so its time starts now
   f.link = f.linkT > 0 && f.link < RULES.linkMax ? f.link + 1 : 1
@@ -249,6 +338,13 @@ function startStrike(f, ev, i) {
   f.s.thrown++
   f.r.thrown++
   setState(f, ATTACK)
+  if (id === RAGE_STRIKE) {
+    f.rage = 0
+    f.slow = f.power = 1
+    f.s.rages++
+    s.stop = RULES.rageStop
+    ev.push({ k: 'rage', i, id: f.atk, stop: s.stop })
+  }
   ev.push({ k: 'swing', i, m: f.move, id: f.atk })
 }
 
@@ -258,10 +354,14 @@ function strike(s, i, ev) {
   const o = s.f[1 - i]
   if (f.pend) {
     // The defender's late packet may still save them.
-    if (guards(o, MOVES[f.pend.m].zone) || --f.pend.left <= 0) {
+    if (slips(o)) {
       const p = f.pend
       f.pend = null
-      if (s.phase === 'fight') land(s, i, p.m, p.power, p.counter, ev, p.id)
+      if (s.phase === 'fight') slipped(s, i, p.m, p.id, ev)
+    } else if (guards(o, MOVES[f.pend.m].zone) || --f.pend.left <= 0) {
+      const p = f.pend
+      f.pend = null
+      if (s.phase === 'fight') land(s, i, p.m, p.power, p.counter, ev, p.id, p.heavy)
     }
     return
   }
@@ -278,21 +378,36 @@ function strike(s, i, ev) {
   const dx = o.x - f.x
   const dz = o.z - f.z
   const d = sqrt(dx * dx + dz * dz) || 1e-6
+  // A dodge beats a strike that would have been close enough, whichever way it went.
+  if (slips(o) && d < m.range + 0.6) {
+    f.hit = 2
+    slipped(s, i, f.move, f.atk, ev)
+    return
+  }
   if (d > m.range || (dx * f.fx + dz * f.fz) / d < m.arc) return
   if (o.st === DOWN || o.st === RISING || o.st === OUT || o.safe > 0) return
   f.hit = 1
   f.hitAt = f.t
   f.linkT = RULES.linkWindow
   if (f.link >= RULES.linkMax) f.rest = w + m.active + Math.ceil(m.recovery * f.slow) - f.t
-  const counter = o.st === ATTACK && o.hit !== 1
-  if (o.grace > 0 && !guards(o, m.zone)) f.pend = { m: f.move, power: f.power, counter, left: o.grace, id: f.atk }
-  else land(s, i, f.move, f.power, counter, ev, f.atk)
+  const counter = (o.st === ATTACK && o.hit !== 1) || f.slip > 0
+  if (o.grace > 0 && !guards(o, m.zone)) f.pend = { m: f.move, power: f.power, counter, heavy: f.heavy, left: o.grace, id: f.atk }
+  else land(s, i, f.move, f.power, counter, ev, f.atk, f.heavy)
+}
+
+// A strike went past a dodging fighter, who may now punish it.
+function slipped(s, i, m, id, ev) {
+  const o = s.f[1 - i]
+  o.slip = RULES.slipTicks
+  o.s.slips++
+  addRage(s, 1 - i, RULES.rageSlip)
+  ev.push({ k: 'slip', i: 1 - i, m, id })
 }
 
 // Head guard covers the head; body guard covers the body and softens leg kicks.
 const guards = (o, zone) => o.st === BLOCK && ((zone === HEAD && o.zone === 1) || (zone !== HEAD && o.zone === 2))
 
-function land(s, i, moveId, power, counter, ev, id) {
+function land(s, i, moveId, power, counter, ev, id, heavy) {
   const f = s.f[i]
   const o = s.f[1 - i]
   const m = MOVES[moveId]
@@ -306,6 +421,7 @@ function land(s, i, moveId, power, counter, ev, id) {
     o.s.blocked++
     if (o.perfectOk && o.blockT <= RULES.perfect) {
       o.s.perfect++
+      addRage(s, 1 - i, RULES.ragePerfect)
       o.sta = min(100, o.sta + 12)
       setState(f, HURT, RULES.perfectStun)
       f.kx = -nx * 1.6
@@ -315,7 +431,7 @@ function land(s, i, moveId, power, counter, ev, id) {
       ev.push({ k: 'perfect', i: 1 - i, m: moveId, id, stop: s.stop })
       return
     }
-    o.guard -= (m.guard * power) / o.mods.defence
+    o.guard = heavy ? 0 : o.guard - (m.guard * power) / o.mods.defence
     o.guardT = 28
     o.kx += nx * m.knock * 0.45
     o.kz += nz * m.knock * 0.45
@@ -323,10 +439,12 @@ function land(s, i, moveId, power, counter, ev, id) {
     o.hp[zone] = max(1, o.hp[zone] - chip) // chip damage never finishes a fight
     if (o.guard <= 0) {
       o.guard = 60
+      f.s.breaks++
+      f.s.heavies += heavy
       setState(o, HURT, RULES.guardBreakStun)
       o.chain = 0
       s.stop = RULES.stopBreak
-      ev.push({ k: 'guardBreak', i, m: moveId, id, stop: s.stop })
+      ev.push({ k: 'guardBreak', i, m: moveId, id, heavy, stop: s.stop })
     } else {
       s.stop = max(s.stop, RULES.stopBlock)
       ev.push({ k: 'blocked', i, m: moveId, id, stop: RULES.stopBlock })
@@ -340,6 +458,8 @@ function land(s, i, moveId, power, counter, ev, id) {
   const spread = 0.94 + random(s) * 0.12
   let dmg = m.damage * power * f.mods[m.skill] * spread * (1 + RULES.comboStep * min(RULES.comboMax, f.combo - 1))
   if (counter) dmg *= RULES.counter
+  if (heavy) dmg *= RULES.heavyDamage
+  f.slip = 0
   if (o.rocked > 0) dmg *= 1.15
   dmg /= zone === HEAD ? o.mods.chin : 1 + (o.mods.defence - 1) * 0.5
   const before = o.hp[zone]
@@ -352,19 +472,29 @@ function land(s, i, moveId, power, counter, ev, id) {
   o.s.taken += dealt
   f.s.zones[zone]++
   if (counter) f.s.counters++
+  f.s.heavies += heavy
+  addRage(s, i, dealt * RULES.rageHit)
+  addRage(s, 1 - i, dealt * RULES.rageTaken)
 
   const wasRocked = o.rocked > 0
   // The first hits of a combo hold the victim until the next one can land; from the third on the
   // stagger is short, so nobody can be locked in place. What the victim pressed is kept.
   o.chain = o.st === HURT ? o.chain + 1 : 1
-  const stagger = m.stagger + (counter ? 4 : 0)
-  setState(o, HURT, o.chain < 3 ? stagger : min(stagger, o.chain === 3 ? RULES.chainStun : RULES.chainEnd))
+  const stagger = m.stagger + (counter ? 4 : 0) + (heavy ? RULES.heavyStagger : 0)
+  // 1 light, 2 heavy, 3 the end of a combo or a rage strike: how big it has to look and sound.
+  const level = o.chain >= 3 || moveId === RAGE_STRIKE ? 3 : heavy || counter || m.damage >= 5 ? 2 : 1
+  const shove = (counter ? 1.3 : 1) * (heavy ? 1.4 : 1) * (o.chain >= 3 ? 1.5 : 1)
+  // Nothing stops a rage strike on its way.
+  const armour = o.st === ATTACK && o.move === RAGE_STRIKE && !o.hit
+  if (!armour) setState(o, HURT, o.chain < 3 ? stagger : min(stagger, o.chain === 3 ? RULES.chainStun : RULES.chainEnd))
   o.combo = 0
-  s.stop = min(RULES.stopMax, max(s.stop, m.stop + (counter ? 1 : 0)))
-  o.kx += nx * m.knock * (counter ? 1.3 : 1)
-  o.kz += nz * m.knock * (counter ? 1.3 : 1)
+  s.stop = min(RULES.stopMax, max(s.stop, m.stop + (counter ? 2 : 0) + (heavy ? 1 : 0)))
+  if (!armour) {
+    o.kx += nx * m.knock * shove
+    o.kz += nz * m.knock * shove
+  }
 
-  const e = { k: 'hit', i, m: moveId, zone, dmg: dealt, counter: counter ? 1 : 0, combo: f.combo, rocked: 0, nx, nz, id, stop: s.stop }
+  const e = { k: 'hit', i, m: moveId, zone, dmg: dealt, counter: counter ? 1 : 0, combo: f.combo, level, heavy, rocked: 0, nx, nz, id, stop: s.stop }
   ev.push(e)
 
   if (o.hp[HEAD] <= 0) return finish(s, i, 'KO', ev, e)
@@ -424,7 +554,7 @@ function countDown(s, ev) {
   if (s.count >= 10) finish(s, 1 - s.down, 'KO', ev, null)
 }
 
-function move(s, ins) {
+function move(s, ins, ev) {
   const [a, b] = s.f
   for (let i = 0; i < 2; i++) {
     const f = s.f[i]
@@ -452,9 +582,19 @@ function move(s, ins) {
     if (f.st === BLOCK) speed *= 0.5
     else if (f.st === ATTACK) speed *= 0.3
     else if (f.st !== IDLE) speed = 0
-    f.vx += (mx * speed - f.vx) * 0.4
-    f.vz += (mz * speed - f.vz) * 0.4
-    if (f.st === ATTACK) {
+    if (f.st === DODGING) {
+      f.vx *= 0.9
+      f.vz *= 0.9
+    } else {
+      f.vx += (mx * speed - f.vx) * 0.4
+      f.vz += (mz * speed - f.vz) * 0.4
+    }
+    const waiting = f.st === ATTACK && f.charge > 0 && !f.heavy
+    if (waiting) {
+      f.fx = dx
+      f.fz = dz
+    }
+    if (f.st === ATTACK && !waiting) {
       const m = MOVES[f.move]
       const w = Math.ceil(m.windup * f.slow)
       if (f.t <= w && d > RULES.minGap + 0.05) {
@@ -489,6 +629,17 @@ function move(s, ins) {
       if (r > RULES.cageRadius) {
         f.x *= RULES.cageRadius / r
         f.z *= RULES.cageRadius / r
+        // Driven into the fence by a hit: they bounce off it, open for one more strike.
+        if (f.st === HURT && !f.walled && (f.kx * f.x + f.kz * f.z) / RULES.cageRadius > RULES.wallSpeed) {
+          f.walled = 1
+          f.dur = max(f.dur, f.t + RULES.wallStun)
+          f.kx *= -0.35
+          f.kz *= -0.35
+          s.stop = min(RULES.stopMax, max(s.stop, 3))
+          const i = f === a ? 0 : 1
+          s.f[1 - i].s.walls++
+          ev.push({ k: 'cage', i, x: f.x / RULES.cageRadius, z: f.z / RULES.cageRadius, stop: s.stop })
+        }
       }
     }
   }
