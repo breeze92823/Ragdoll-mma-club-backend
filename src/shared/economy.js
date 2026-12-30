@@ -291,8 +291,9 @@ export function act(p, action, now, rand = Math.random) {
 
 // --- After a fight ----------------------------------------------------------------------------
 // f: the fight state (sim.js); me: this player's corner; mode: 'career' | 'quick' | 'online'.
-// mult: live event multipliers { cash, xp }. Returns everything the results screen shows.
-export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult = {} }) {
+// mult: live event multipliers { cash, xp }. share: part of the pay that is given (less for fighting
+// the same person again and again). Returns everything the results screen shows.
+export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult = {}, share = 1 }) {
   refresh(p, now)
   const r = f.result
   const s = f.f[me].s
@@ -301,7 +302,7 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
   const ko = won && (r.method === 'KO' || r.method === 'TKO')
   const quit = r.method === 'FORFEIT' && !won
   const lines = []
-  const add = (label, cash) => cash > 0 && lines.push({ label, cash: Math.round(cash) })
+  const add = (label, cash) => cash > 0 && lines.push({ label, cash: Math.round(cash * share) })
   p.fights++
   if (won) {
     p.wins++
@@ -330,12 +331,12 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
     add('Counters', Math.min(12, s.counters) * 5)
     if (won && p.streak > 1) add(`${p.streak} win streak`, Math.min(6, p.streak - 1) * 20)
   }
-  const base = lines.reduce((n, l) => n + l.cash, 0)
+  const base = lines.reduce((n, l) => n + l.cash, 0) / share // the bonuses below are cut like the rest
   const eventCash = Math.max(1, mult.cash ?? 1)
   if (eventCash > 1) add('Event bonus', base * (eventCash - 1))
   if (p.boostUntil > now) add('2x Cash', base)
   const cash = lines.reduce((n, l) => n + l.cash, 0)
-  const xp = quit ? 0 : Math.round(((won ? 80 : draw ? 55 : 40) + (ko ? 20 : 0) + Math.min(25, s.landed * 0.5 + s.perfect * 2)) * Math.max(1, mult.xp ?? 1))
+  const xp = quit ? 0 : Math.round(((won ? 80 : draw ? 55 : 40) + (ko ? 20 : 0) + Math.min(25, s.landed * 0.5 + s.perfect * 2)) * Math.max(1, mult.xp ?? 1) * share)
 
   const before = levelOf(p.xp)
   p.cash = Math.min(CAP, p.cash + cash)
@@ -358,7 +359,7 @@ export function settleFight(p, f, me, { mode = 'quick', foeStep = -1, now, mult 
   }
   const today = { landed: s.landed, wins: won ? 1 : 0, kos: ko ? 1 : 0, perfect: s.perfect, counters: s.counters, body: s.zones[1], legs: s.zones[2], fights: quit ? 0 : 1, combo4: s.best >= 4 ? 1 : 0, slips: s.slips ?? 0, heavies: s.heavies ?? 0, walls: s.walls ?? 0, rages: s.rages ?? 0 }
   for (const c of challengesOf(p.challengeDay)) p.challenge[c.id] = Math.min(c.goal, (p.challenge[c.id] ?? 0) + today[c.stat])
-  return { won, draw, ko, method: r.method, cash, xp, lines, before, after, levels, advanced, belt, seconds: Math.round(r.total / TICK_RATE) }
+  return { won, draw, ko, method: r.method, share, cash, xp, lines, before, after, levels, advanced, belt, seconds: Math.round(r.total / TICK_RATE) }
 }
 
 // Ribbons earned by a finished online fight or career moment (server side).

@@ -2,12 +2,16 @@ import { Room, type Client } from "colyseus";
 
 import * as bloxity from "../bloxity.js";
 import { CHALLENGE_SECONDS, EMOTE_MAX_LEN, LEADERBOARD_EVERY_MS, OUTFIT_MAX_LEN, QUEUE_BOT_SECONDS, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, TICK_MS } from "../constants.js";
-import { SHARED_VERSION, act, give, levelOf, modsFor, readProfile, replayFight, ribbonsFor, settleFight, type FightState, type Profile, type Settled } from "../economy.js";
+import { SHARED_VERSION, act, give, levelOf, modsFor, readProfile, replayFight, ribbonsFor, settleFight, sparFoe, type FightState, type Profile, type Settled } from "../economy.js";
 import { cleanName, cleanPfp, verifyToken, type Account } from "../identity.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
 import { LiveFight } from "../liveFight.js";
+import { choosePairs, type Returning, type Seeker } from "../matching.js";
+import { logAfter, logMatch, type Logged } from "../matchLog.js";
 import { applyAvatar, applyPose } from "../presence.js";
 import { loadProfile, saveProfile } from "../profiles.js";
+import { FULL_PAY_FIGHTS, metToday, payShare, record, recordSpar, rivalOf, skillOf, sparLevel } from "../rating.js";
+import { RULES } from "../shared/moves.js";
 import { FightInfo, GymState, PlayerState } from "./schema/GymState.js";
 
 // Everything the server knows about one connection.
@@ -24,20 +28,35 @@ interface Seat {
   offered: boolean;
   fight: LiveFight | null;
   watching: string;
-  bot: null | { seed: number; foeStep: number; mods: Record<string, number>; startedAt: number; revives: number };
+  held: boolean; // this search waited for a better opponent
+  // The last online fight: who comes back soon, and what players do after a fight.
+  last: null | { at: number; quick: boolean; corner: number; log: Logged };
+  // level: a sparring bot instead of a career one. waited: how long the search had run before it.
+  bot: null | { seed: number; level?: number; waited: number; foeStep: number; mods: Record<string, number>; startedAt: number; revives: number };
   spareRevive: boolean;
   rewardable: null | { cash: number; at: number }; // last fight's Cash, for "double it" videos
   tokens: number; // request budget, refilled over time
   tokensAt: number;
 }
+type Kind = "quick" | "challenge"; // a rematch keeps the kind of the fight before it
+// What the room knows about a running fight. Only rated ones move skill, online records and boards.
+interface Bout { kind: Kind; rated: boolean; skills: { r: number; rd: number }[]; log: Record<string, unknown> }
 interface JoinOptions { token?: unknown; username?: unknown; pfp?: unknown; outfit?: unknown; pose?: unknown; avatar?: unknown; version?: unknown }
 
 const GEAR_ORDER = ["gloves", "shorts", "wraps", "walkout", "ko", "pose"];
 let nextFight = 1;
 let nextGuest = 1;
 
+// The save as its owner may see it: how matchmaking rates them stays here.
+const visible = ({ mm: _mm, ...p }: Profile) => p;
+// Damage was nearly even, so it could have gone either way.
+function wasClose(f: FightState) {
+  const [a, b] = f.f.map((x) => x.s.dmg as number);
+  return f.result!.method !== "FORFEIT" && a + b > 0 && Math.min(a, b) / (a + b) >= 0.4;
+}
+
 /**
- * The fight gym. Sixteen players share a lobby and fight each other in up to eight fights at once,
+ * The fight gym. Fifty players share a lobby and fight each other in up to 25 fights at once,
  * all in this one room: nobody is ever moved to another. The server owns identity, saves, fights,
  * results and rewards; clients send wishes and button presses.
  */
@@ -47,7 +66,9 @@ export class GymRoom extends Room<{ state: GymState }> {
   seats = new Map<string, Seat>();
   fights = new Map<string, LiveFight>();
   private challenges = new Map<string, { to: string; until: number }>(); // from -> to
-  private rematches = new Map<string, { with: string; until: number }>();
+  private rematches = new Map<string, { with: string; until: number; kind: Kind }>();
+  private bouts = new Map<string, Bout>(); // by fight id
+  private backMs = 10_000; // how long players usually take from the end of a fight to the next search
 
   messages = {
     // --- Identity and progress ---
@@ -59,31 +80,34 @@ export class GymRoom extends Room<{ state: GymState }> {
     act: (client: Client, action: unknown) => this.change(client, (p, now) => act(p, action, now)),
 
     // --- Bot fights: played on the client, checked here from the input log ---
-    botStart: (client: Client, m: { step?: unknown }) => {
+    // { step }: a career fighter. { spar: true }: a bot about as good as the player.
+    botStart: (client: Client, m: { step?: unknown; spar?: unknown }) => {
       const s = this.seats.get(client.sessionId);
-      const foeStep = m?.step;
-      if (!s?.loaded || s.fight || !Number.isInteger(foeStep) || (foeStep as number) < 0 || (foeStep as number) > s.profile.step) return { ok: false };
+      const level = s?.loaded && m?.spar === true ? sparLevel(this.skill(s).r, s.profile.mm.spar) : undefined;
+      const foeStep = level === undefined ? m?.step : sparFoe(level);
+      if (!s?.loaded || s.fight || !Number.isInteger(foeStep) || (foeStep as number) < 0 || (level === undefined && (foeStep as number) > s.profile.step)) return { ok: false };
+      this.endBot(s);
       this.unqueueFor(s, "bot");
-      s.bot = { seed: (Math.random() * 2 ** 31) | 0, foeStep: foeStep as number, mods: modsFor(s.profile.up), startedAt: Date.now(), revives: s.spareRevive ? 1 : 0 };
+      s.bot = { seed: (Math.random() * 2 ** 31) | 0, foeStep: foeStep as number, level, waited: s.queuedAt ? Date.now() - s.queuedAt : 0, mods: modsFor(s.profile.up), startedAt: Date.now(), revives: s.spareRevive ? 1 : 0 };
       s.spareRevive = false;
-      return { ok: true, seed: s.bot.seed, mods: s.bot.mods, revives: s.bot.revives };
+      return { ok: true, seed: s.bot.seed, mods: s.bot.mods, revives: s.bot.revives, ...(level !== undefined && { step: foeStep, level }) };
     },
     botEnd: async (client: Client, m: { log?: unknown }) => {
       const s = this.seats.get(client.sessionId);
       const b = s?.bot;
       if (!s || !b) return { ok: false, reason: "none" };
-      s.bot = null;
-      if (s.p.busy === "bot") s.p.busy = "";
+      this.endBot(s);
       const state = replayFight(b, m?.log);
       // Real time must have passed too, or the log was not played but computed.
       if (!state || Date.now() - b.startedAt < (state.tick / 30) * 1000 * 0.85) return { ok: false, reason: "invalid" };
-      return this.settle(s, state, 0, "career", b.foeStep);
+      if (b.level === undefined) return this.settle(s, state, 0, "career", { foeStep: b.foeStep });
+      const { winner, method } = state.result!;
+      void logMatch({ at: new Date(), kind: "spar", players: [{ id: s.account?.userId ?? "", r: Math.round(this.skill(s).r) }], level: b.level, winner, method, seconds: Math.round(state.tick / 30) });
+      return this.settle(s, state, 0, "quick", { book: (p) => recordSpar(p.mm, winner === 0, winner < 0) });
     },
     botQuit: (client: Client) => {
       const s = this.seats.get(client.sessionId);
-      if (!s) return;
-      s.bot = null;
-      if (s.p.busy === "bot") s.p.busy = "";
+      if (s) this.endBot(s);
     },
 
     // --- Finding a fight ---
@@ -95,9 +119,19 @@ export class GymRoom extends Room<{ state: GymState }> {
         if (s.p.busy === "queue") s.p.busy = "";
         return;
       }
-      s.queuedAt = Date.now();
+      this.endBot(s); // whoever searches again has left their bot fight, finished or not
+      const now = Date.now();
+      if (s.last && now - s.last.at < 60_000) {
+        if (s.last.quick) this.backMs += (Math.max(1000, now - s.last.at) - this.backMs) * 0.1;
+        void logAfter(s.last.log, s.last.corner, "again");
+      }
+      s.last = null;
+      if (!s.queuedAt) {
+        s.queuedAt = now; // coming back from a sparring fight keeps its place
+        s.held = false;
+      }
       s.offered = false;
-      if (!s.bot) s.p.busy = "queue";
+      s.p.busy = "queue";
       this.pair();
     },
     challenge: (client: Client, m: { to?: unknown }) => {
@@ -125,9 +159,9 @@ export class GymRoom extends Room<{ state: GymState }> {
       const r = this.rematches.get(client.sessionId);
       const o = r && this.seats.get(r.with);
       if (!s || !o || s.fight || o.fight || r.until < Date.now()) return { ok: false, reason: "gone" };
-      const theirs = this.rematches.get(r.with) as { with: string; until: number; wants?: boolean } | undefined;
+      const theirs = this.rematches.get(r.with) as { with: string; until: number; kind: Kind; wants?: boolean } | undefined;
       if (theirs?.with === client.sessionId && theirs.wants) {
-        this.start(s, o);
+        this.start(s, o, r.kind);
         return { ok: true };
       }
       (r as { wants?: boolean }).wants = true;
@@ -194,7 +228,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     this.state.players.set(client.sessionId, p);
     const s: Seat = {
       client, p, account: null, guestId: `guest-${nextGuest++}`, profile: readProfile(null, Date.now()), loaded: false, job: Promise.resolve(), epoch: 0,
-      queuedAt: 0, offered: false, fight: null, watching: "", bot: null, spareRevive: false, rewardable: null, tokens: 30, tokensAt: Date.now(),
+      queuedAt: 0, offered: false, held: false, last: null, fight: null, watching: "", bot: null, spareRevive: false, rewardable: null, tokens: 30, tokensAt: Date.now(),
     };
     this.seats.set(client.sessionId, s);
     client.send("hello", { version: SHARED_VERSION, knobs: bloxity.live() });
@@ -206,6 +240,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     const s = this.seats.get(client.sessionId);
     if (!s) return;
     s.queuedAt = 0;
+    if (s.last) s.last.quick = false; // not somebody to wait for
     if (s.p.busy === "queue") s.p.busy = "";
     if (s.fight) {
       s.fight.drop(s.fight.corner(client.sessionId), Date.now());
@@ -237,7 +272,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     if (s.fight) {
       s.fight.quit(s.fight.corner(client.sessionId));
       this.finish(s.fight);
-    }
+    } else if (s.last && Date.now() - s.last.at < 60_000) void logAfter(s.last.log, s.last.corner, "left");
     this.forget(client.sessionId);
   }
   onDispose() {
@@ -271,7 +306,8 @@ export class GymRoom extends Room<{ state: GymState }> {
     s.p.username = account?.name || cleanName(m?.username) || `Guest ${s.guestId.slice(6)}`;
     s.p.pfp = account?.pfp || cleanPfp(m?.pfp);
     s.p.outfit = account?.outfit || (typeof m?.outfit === "string" ? m.outfit.slice(0, OUTFIT_MAX_LEN) : "");
-    if (account) this.evictOthers(s, account.userId);
+    if (account) await this.evictOthers(s, account.userId);
+    if (s.epoch !== epoch || !this.seats.has(s.client.sessionId)) return;
     let loaded: { profile: Profile; isNew: boolean };
     try {
       loaded = await loadProfile(account?.userId ?? "", account?.carriedFrom);
@@ -291,14 +327,16 @@ export class GymRoom extends Room<{ state: GymState }> {
     if (account) void bloxity.ownedRibbons(account.userId).then((r) => r && s.epoch === epoch && (s.profile.ribbons = [...new Set([...s.profile.ribbons, ...r])]));
   }
   // One account, one live session in this room.
-  private evictOthers(s: Seat, userId: string) {
+  private async evictOthers(s: Seat, userId: string) {
+    const jobs: Promise<unknown>[] = [];
     for (const [id, o] of this.seats) {
       if (o === s || o.account?.userId !== userId) continue;
       if (o.fight) {
         o.fight.quit(o.fight.corner(id));
         this.finish(o.fight);
       }
-      o.epoch++;
+      // What it was doing is still booked (a fight left this way is lost), then its save is read.
+      jobs.push(o.job.finally(() => o.epoch++));
       this.forget(id);
       try {
         o.client.send("replaced", {});
@@ -307,6 +345,7 @@ export class GymRoom extends Room<{ state: GymState }> {
         // Already gone.
       }
     }
+    await Promise.all(jobs);
   }
   private show(s: Seat) {
     s.p.level = levelOf(s.profile.xp).level;
@@ -315,7 +354,7 @@ export class GymRoom extends Room<{ state: GymState }> {
     s.p.gear = GEAR_ORDER.map((k) => s.profile.gear[k]).join(",");
   }
   private sendProfile(s: Seat) {
-    s.client.send("profile", { profile: s.profile, saved: !!s.account });
+    s.client.send("profile", { profile: visible(s.profile), saved: !!s.account });
   }
   private async sendBoards(s: Seat) {
     const [boards, ranks] = await Promise.all([topBoards(), ranksOf(s.account?.userId ?? "")]);
@@ -369,11 +408,12 @@ export class GymRoom extends Room<{ state: GymState }> {
   }
 
   // Pays a finished fight.
-  private async settle(s: Seat, state: FightState, me: number, mode: "career" | "online", foeStep = -1): Promise<unknown> {
+  private async settle(s: Seat, state: FightState, me: number, mode: "career" | "online" | "quick", { foeStep = -1, share = 1, book }: { foeStep?: number; share?: number; book?: (p: Profile) => void } = {}): Promise<unknown> {
     let settled: Settled | null = null;
     let ribbons: string[] = [];
     const save = () => this.apply(s, (p, now) => {
-      settled = settleFight(p, state, me, { mode, foeStep, now, mult: bloxity.multipliers() });
+      settled = settleFight(p, state, me, { mode, foeStep, now, share, mult: bloxity.multipliers() });
+      book?.(p);
       ribbons = ribbonsFor(p, state, me, settled);
       p.ribbons.push(...ribbons);
       return { ok: true };
@@ -387,7 +427,7 @@ export class GymRoom extends Room<{ state: GymState }> {
       if (ribbons.length) void bloxity.awardRibbons(s.account.userId, ribbons);
       if (mode === "online") void bloxity.reportFight(s.account.userId, s.profile, done, state);
     }
-    return { ok: true, res: done, ribbons, profile: s.profile };
+    return { ok: true, res: done, ribbons, profile: visible(s.profile) };
   }
 
   // --- Matchmaking inside the room --------------------------------------------------------------
@@ -395,24 +435,72 @@ export class GymRoom extends Room<{ state: GymState }> {
     if (s.queuedAt) return; // still looking while fighting a bot
     s.p.busy = busy;
   }
+  private endBot(s: Seat) {
+    if (s.bot && s.queuedAt) s.queuedAt = Date.now() - s.bot.waited; // sparring is not waiting
+    s.bot = null;
+    if (s.p.busy === "bot") s.p.busy = "";
+  }
+  // Who somebody is to matchmaking, whatever connection they are on.
+  private who(s: Seat) {
+    return s.account?.userId || s.guestId;
+  }
+  private skill(s: Seat) {
+    return skillOf(s.profile.mm, s.profile.step, Date.now());
+  }
   private pair() {
-    const waiting = [...this.seats.values()].filter((s) => s.queuedAt && !s.fight && !s.bot && s.loaded).sort((a, b) => a.queuedAt - b.queuedAt);
-    while (waiting.length > 1) this.start(waiting.shift()!, waiting.shift()!);
+    const now = Date.now();
+    const seek = (s: Seat, waited: number): Seeker & { s: Seat } => ({ s, who: this.who(s), r: this.skill(s).r, mm: s.profile.mm, waited });
+    const waiting = [...this.seats.values()].filter((s) => s.queuedAt && !s.fight && !s.bot && s.loaded).map((s) => seek(s, now - s.queuedAt));
+    if (waiting.length < 2) return;
+    const returning: Returning[] = [];
+    for (const s of this.seats.values()) {
+      const eta = this.backIn(s, now);
+      if (eta !== null) returning.push({ ...seek(s, 0), eta });
+    }
+    const held = new Set<string>();
+    for (const { a, b, gap, cost } of choosePairs(waiting, returning, now, held)) this.start(a.s, b.s, "quick", { gap: Math.round(gap), cost: Math.round(cost) });
+    for (const w of waiting) if (held.has(w.who)) w.s.held = true;
+  }
+  // Milliseconds until this player probably searches again, or null when nobody can tell.
+  private backIn(s: Seat, now: number): number | null {
+    if (!s.loaded || s.queuedAt || s.bot) return null;
+    if (s.fight) {
+      const f = s.fight;
+      if (this.bouts.get(f.id)?.kind !== "quick" || !f.started || f.away[0] || f.away[1]) return null;
+      const last = f.state.round >= RULES.rounds && f.state.clock <= 10 * 30;
+      return last ? (f.state.clock / 30) * 1000 + this.backMs : null;
+    }
+    if (!s.last?.quick) return null;
+    const eta = this.backMs - (now - s.last.at);
+    return eta > -5000 ? Math.max(500, eta) : null;
   }
   private accept(s: Seat, from: string) {
     this.challenges.delete(from);
     const o = this.seats.get(from);
     if (!o || o.fight || s.fight || !o.loaded || !s.loaded) return { ok: false, reason: "gone" };
-    this.start(o, s);
+    this.start(o, s, "challenge");
     return { ok: true };
   }
-  private start(a: Seat, b: Seat) {
+  private start(a: Seat, b: Seat, kind: Kind, quality: Record<string, number> = {}) {
     const id = `f${nextFight++}`;
+    const now = Date.now();
+    const skills = [this.skill(a), this.skill(b)];
+    const met = Math.max(metToday(a.profile.mm, this.who(b), now), metToday(b.profile.mm, this.who(a), now));
+    const rival = (s: Seat, o: Seat) => rivalOf(s.profile.mm, this.who(o));
+    this.bouts.set(id, {
+      kind, skills, rated: kind === "quick" && met < FULL_PAY_FIGHTS,
+      log: {
+        ...quality, met, rival: !!(rival(a, b) || rival(b, a)),
+        players: [a, b].map((s, i) => ({ id: s.account?.userId ?? "", r: Math.round(skills[i].r), rd: Math.round(skills[i].rd), n: s.profile.mm.n, run: s.profile.mm.run, waited: s.queuedAt ? now - s.queuedAt : 0, held: s.held })),
+      },
+    });
     const f = new LiveFight(id, [a.client.sessionId, b.client.sessionId], [modsFor(a.profile.up, true), modsFor(b.profile.up, true)], Date.now());
     this.fights.set(id, f);
     for (const s of [a, b]) {
       s.fight = f;
       s.queuedAt = 0;
+      s.held = false;
+      s.last = null;
       s.bot = null;
       s.watching = "";
       s.p.busy = id;
@@ -424,8 +512,12 @@ export class GymRoom extends Room<{ state: GymState }> {
     info.a = a.client.sessionId;
     info.b = b.client.sessionId;
     const intro = this.introduce(f);
-    a.client.send("matched", { ...intro, corner: 0 });
-    b.client.send("matched", { ...intro, corner: 1 });
+    const versus = (s: Seat, o: Seat) => {
+      const v = rival(s, o);
+      return v && { rival: { wins: v.wins, losses: v.losses } };
+    };
+    a.client.send("matched", { ...intro, corner: 0, ...versus(a, b) });
+    b.client.send("matched", { ...intro, corner: 1, ...versus(b, a) });
   }
   private introduce(f: LiveFight) {
     return { fight: f.id, seats: f.seats, mods: f.state.f.map((x) => x.mods), started: f.started };
@@ -478,17 +570,34 @@ export class GymRoom extends Room<{ state: GymState }> {
   private finish(f: LiveFight) {
     if (!this.fights.delete(f.id)) return;
     this.state.fights.delete(f.id);
-    const until = Date.now() + 60_000;
+    const now = Date.now();
+    const until = now + 60_000;
+    const bout = this.bouts.get(f.id)!;
+    this.bouts.delete(f.id);
+    const { winner, method, total } = f.state.result!;
+    const close = wasClose(f.state);
+    const log = logMatch({ at: new Date(now), kind: bout.kind, rated: bout.rated, ...bout.log, winner, method, round: f.state.round, seconds: Math.round(total / 30), damage: f.state.f.map((x) => Math.round(x.s.dmg)), close });
+    // Read before anything is booked: both sides are judged by who they were in this fight.
+    const both = f.seats.map((id) => this.seats.get(id));
     f.seats.forEach((id, me) => {
       const s = this.seats.get(id);
       if (!s || s.fight !== f) return;
       s.fight = null;
       if (s.p.busy === f.id) s.p.busy = "";
-      if (!f.forfeited) this.rematches.set(id, { with: f.seats[1 - me], until });
+      if (!f.forfeited) this.rematches.set(id, { with: f.seats[1 - me], until, kind: bout.kind });
       else this.rematches.delete(id);
       // The final state goes out at once; the reward follows when it is safely stored.
       s.client.send("over", { fight: f.id, state: f.state });
-      void this.settle(s, f.state, me, "online").then((r) => this.seats.has(id) && s.client.send("reward", r));
+      s.last = { at: now, quick: bout.kind === "quick", corner: me, log };
+      const o = both[1 - me];
+      const who = o ? this.who(o) : "";
+      let rivals = false;
+      void this.settle(s, f.state, me, bout.rated ? "online" : "quick", {
+        share: payShare(metToday(s.profile.mm, who, now)),
+        book: (p) => {
+          if (who) rivals = record(p.mm, { who, foe: bout.skills[1 - me], score: winner === me ? 1 : winner < 0 ? 0.5 : 0, quit: method === "FORFEIT", close, rated: bout.rated, careerStep: p.step, now });
+        },
+      }).then((r: any) => this.seats.has(id) && s.client.send("reward", rivals ? { ...r, rival: o!.p.username } : r));
     });
     for (const s of this.seats.values()) {
       if (s.watching !== f.id) continue;

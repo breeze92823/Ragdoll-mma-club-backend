@@ -18,6 +18,7 @@ export interface PlayerDoc {
 
 let client: MongoClient | null = null;
 let players: Collection<PlayerDoc> | null = null;
+let matches: Collection | null = null; // matchLog.ts
 
 export async function connectDb(): Promise<void> {
   const uri = process.env.MONGODB_URI;
@@ -30,12 +31,15 @@ export async function connectDb(): Promise<void> {
     await client.connect();
     // No dbName: the injected URI already points at this game+channel's database.
     players = client.db().collection<PlayerDoc>("players");
+    matches = client.db().collection("matches");
     console.log("[db] connected to MongoDB");
+    matches.createIndex({ at: 1 }, { expireAfterSeconds: 90 * 86_400 }).catch((err) => console.warn("[db] index on matches failed", err));
     for (const stat of LEADERBOARD_STATS) players.createIndex({ [stat]: -1 }).catch((err) => console.warn(`[db] index on ${stat} failed`, err));
   } catch (err) {
     console.warn("[db] connect failed -- player progress will not persist:", err);
     client = null;
     players = null;
+    matches = null;
   }
 }
 
@@ -44,7 +48,14 @@ export function getPlayers(): Collection<PlayerDoc> | null {
   return players;
 }
 
-// Test-only seam.
+export function getMatches(): Collection | null {
+  return matches;
+}
+
+// Test-only seams.
+export function __setMatchesForTest(fake: Collection | null): void {
+  matches = fake;
+}
 export function __setPlayersForTest(fake: Collection<PlayerDoc> | null): void {
   players = fake;
 }

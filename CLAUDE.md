@@ -9,6 +9,10 @@ Colyseus + MongoDB game server for `../Ragdoll-mma-club`. The brief is `../GAME_
 ## Files (`src/`)
 - `rooms/GymRoom.ts`: the one room, `gym`, 50 players, up to 25 fights. `Seat` holds everything private about a connection. `apply()` is the only way a profile changes: on a copy, saved first, one change after another.
 - `liveFight.ts`: one online fight at 30 ticks a second, no sockets. Input queues, lag compensation (`grace`, at most 4 ticks), 20 s to return in total, forfeits.
+- `rating.ts`: skill (Glicko-2), losing and winning runs, recent opponents, rivals, sparring level. Saved as `mm` in the profile and **never sent to a client** (`visible()` in `GymRoom.ts` removes it).
+- `matching.ts`: pure pairing rules: how wide the search is after how long, the match cost, and waiting for somebody better who is about to be free. It chooses opponents and never changes a fight.
+- `matchLog.ts`: one record per online or sparring fight in the `matches` collection, kept 90 days, for tuning.
+- Only quick matches, and at most 3 a day against the same person, move skill, online records and boards. Challenges and their rematches never do. From the 4th fight a day against one person the pay drops.
 - `identity.ts`: asks Bloxity whose token it is (`/v1/auth/game-token/verify`). Nothing the client says about its account is used. No or refused token = guest with a server-made id, never saved.
 - `profiles.ts`: load and save with a revision number, so two servers cannot overwrite each other.
 - `bloxity.ts`: leaderboards, ribbons, event knobs, video rewards. All skipped without `BLOXITY_REPORT_TOKEN`. Board, ribbon, knob and video item ids are **permanent** once deployed.
@@ -16,7 +20,7 @@ Colyseus + MongoDB game server for `../Ragdoll-mma-club`. The brief is `../GAME_
 - `economy.ts`: TypeScript types for the shared rules.
 
 ## Messages
-- Requests with an answer (`room.request`): `act` (shop, upgrades, crates, dailies), `botStart` {step}, `botEnd` {log}, `challenge` {to}, `answer` {from, yes}, `rematch`, `watch` {fight}, `video` {token}.
+- Requests with an answer (`room.request`): `act` (shop, upgrades, crates, dailies), `botStart` {step} or {spar: true} (the server picks the bot and its level), `botEnd` {log}, `challenge` {to}, `answer` {from, yes}, `rematch`, `watch` {fight}, `video` {token}.
 - One-way: `identify` {token}, `queue` {on}, `ready`, `skip`, `i` [first number, inputs, newest tick seen], `quit`, `botQuit`, `pose`, `setAvatar`, `emote`.
 - From the server: `hello`, `profile`, `matched`, `snap`, `over`, `reward`, `away`, `offerBot`, `challenge`, `declined`, `rematch`, `skipped`, `wantsSkip`, `free`, `knobs`, `leaderboard`, `trouble`, `replaced`.
 - Bot fights run on the client; `botEnd` sends the input log and the server plays it again from its own seed before paying (`shared/replay.js`).
