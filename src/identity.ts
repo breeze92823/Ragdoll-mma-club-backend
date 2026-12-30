@@ -8,7 +8,7 @@ export interface Account {
   name: string;
   pfp: string;
   outfit: string;
-  carriedFrom: string; // the guest account this one continues (CrazyGames and similar), or ""
+  carriedFrom: string[]; // platform guests this browser played as before signing in (CrazyGames)
 }
 export const cleanName = (v: unknown) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f<>]/g, "").trim().slice(0, NAME_MAX) : "");
 export const cleanPfp = (v: unknown) => (typeof v === "string" && v.length <= PFP_MAX_LEN && /^https:\/\//i.test(v) ? v : "");
@@ -29,7 +29,7 @@ async function askBloxity(token: string): Promise<Account | null> {
   const id = text(data?.user?._id);
   if (!data?.valid || !id) return null;
   const u = data.user!;
-  return { userId: id, name: cleanName(u.displayName) || cleanName(u.username) || "Fighter", pfp: cleanPfp(u.pfp), outfit: text(u.outfitKey, 300), carriedFrom: text(data.carriedFrom) };
+  return { userId: id, name: cleanName(u.displayName) || cleanName(u.username) || "Fighter", pfp: cleanPfp(u.pfp), outfit: text(u.outfitKey, 300), carriedFrom: (Array.isArray(data.carriedFrom) ? data.carriedFrom : []).map((v) => text(v)).filter(Boolean).slice(0, 5) };
 }
 let verifier: Verifier = askBloxity;
 

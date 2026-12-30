@@ -77,6 +77,13 @@ describe("identity and saves", () => {
     }
     assert.strictEqual(db.docs.get("old").cash, 7000);
   });
+  it("moves a platform guest's save to the first account that signs in, and to no other", async () => {
+    fakePlayers([{ _id: "g1", cash: 1234, fights: 3, rev: 2 }]);
+    const room = await gym(srv);
+    const a = await join(srv, room, { token: "account-first+g1" });
+    const b = await join(srv, room, { token: "account-second+g1" });
+    assert.deepStrictEqual([a, b].map((p) => room.seats.get(p.id)!.profile.cash), [1234, 300]);
+  });
   it("keeps one live session per account", async () => {
     fakePlayers();
     const room = await gym(srv);

@@ -4,15 +4,19 @@ import { getPlayers } from "./db.js";
 // Loading and storing profiles. Every write names the revision it read; if another server has saved
 // this account since, nothing is written and the caller loads again, so no reward can be paid twice
 // or lost to an older copy.
-export async function loadProfile(userId: string, carriedFrom = ""): Promise<{ profile: Profile; isNew: boolean }> {
+export async function loadProfile(userId: string, carriedFrom: string[] = []): Promise<{ profile: Profile; isNew: boolean }> {
   const players = getPlayers();
   const now = Date.now();
   if (!userId || !players) return { profile: readProfile(null, now), isNew: true };
   let doc = await players.findOne({ _id: userId });
-  if (!doc && carriedFrom && carriedFrom !== userId) {
-    // First sign-in after playing as a platform guest: their progress comes along.
-    const old = await players.findOne({ _id: carriedFrom });
-    if (old) return { profile: { ...readProfile(old, now), rev: 0 }, isNew: true };
+  for (const guest of doc ? [] : carriedFrom) {
+    // First sign-in after playing as a platform guest: that progress comes along, to one account
+    // only, so the guest save is marked before it is copied.
+    if (guest === userId) continue;
+    const claimed = await players.updateOne({ _id: guest, carriedTo: { $exists: false } }, { $set: { carriedTo: userId } });
+    if (!claimed.matchedCount) continue;
+    const old = await players.findOne({ _id: guest });
+    if (old) return { profile: { ...readProfile(old, now), rev: 0 }, isNew: false };
   }
   return { profile: readProfile(doc, now), isNew: !doc };
 }

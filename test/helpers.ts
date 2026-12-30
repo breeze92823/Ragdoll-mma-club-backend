@@ -43,7 +43,7 @@ export function fakePlayers(seed: PlayerDoc[] = []) {
     async updateOne(f: any, u: any) {
       if (fake.down) throw new Error("down");
       const d = docs.get(f._id);
-      if (!d || (f.rev !== undefined && d.rev !== f.rev)) return { matchedCount: 0 };
+      if (!d || (f.rev !== undefined && d.rev !== f.rev) || (f.carriedTo && d.carriedTo)) return { matchedCount: 0 };
       Object.assign(d, structuredClone(u.$set));
       return { matchedCount: 1 };
     },
@@ -67,7 +67,7 @@ export function fakePlayers(seed: PlayerDoc[] = []) {
 }
 // Tokens in tests look like "account-<account id>"; anything else is refused, like Bloxity would.
 export const fakeLogin = () =>
-  __setVerifierForTest(async (t) => (t.startsWith("account-") ? { userId: t.slice(8), name: `Name ${t.slice(8)}`, pfp: "https://static.bloxity.io/p.png", outfit: "", carriedFrom: "" } : null));
+  __setVerifierForTest(async (t) => (t.startsWith("account-") ? { userId: t.slice(8).split("+")[0], name: `Name ${t.slice(8)}`, pfp: "https://static.bloxity.io/p.png", outfit: "", carriedFrom: t.includes("+") ? [t.split("+")[1]] : [] } : null));
 
 export interface Player { room: any; id: string; got: Record<string, any[]>; last: (k: string) => any }
 const TYPES = ["hello", "profile", "leaderboard", "matched", "snap", "over", "reward", "challenge", "declined", "rematch", "away", "offerBot", "skipped", "wantsSkip", "free", "knobs", "trouble", "replaced"];
