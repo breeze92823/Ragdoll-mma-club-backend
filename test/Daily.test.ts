@@ -2,9 +2,9 @@ import assert from "assert";
 import type { ColyseusTestServer } from "@colyseus/testing";
 
 import type appConfig from "../src/app.config.js";
-import { WorldState } from "../src/rooms/schema/WorldState.js";
+import { GymState } from "../src/rooms/schema/GymState.js";
 import { __setPlayersForTest } from "../src/db.js";
-import { DAILY_DAYS } from "../src/constants.js";
+import { DAILY_CASH, DAILY_DAYS } from "../src/constants.js";
 import { claimDaily, readDaily, rollDaily, utcDay } from "../src/daily.js";
 import { fakePlayers, sleep } from "./fakePlayers.js";
 import { testServer } from "./server.js";
@@ -44,9 +44,9 @@ describe("daily reward room", () => {
 
   it("unlocks today on join, stores claims and refuses a second claim", async () => {
     const today = utcDay();
-    const fake = fakePlayers([{ _id: "d1", dailyDay: 1, dailyLast: today - 1, dailyClaimed: [0], version: 1, updatedAt: new Date() }]);
+    const fake = fakePlayers([{ _id: "d1", dailyDay: 1, dailyLast: today - 1, dailyClaimed: [0], cash: 40, version: 1, updatedAt: new Date() }]);
     __setPlayersForTest(fake);
-    const room = await colyseus.createRoom<WorldState>("world", {});
+    const room = await colyseus.createRoom<GymState>("gym", {});
     const c = await colyseus.connectTo(room, { userId: "d1" });
     let daily: any = null;
     const results: any[] = [];
@@ -68,19 +68,16 @@ describe("daily reward room", () => {
     assert.strictEqual(results.length, 3);
     assert.deepStrictEqual(results.filter((r) => r.ok).map((r) => r.day), [1]);
     assert.deepStrictEqual((fake.docs.get("d1") as any).dailyClaimed, [0, 1]);
-
-    // saveProgress can't touch the server-owned fields.
-    c.send("saveProgress", { trophies: 1, dailyDay: 7, dailyClaimed: [] });
-    await sleep(150);
-    assert.strictEqual((fake.docs.get("d1") as any).dailyDay, 2);
-    assert.deepStrictEqual((fake.docs.get("d1") as any).dailyClaimed, [0, 1]);
+    const paid = results.find((r) => r.ok);
+    assert.deepStrictEqual([paid.cash, paid.totalCash], [DAILY_CASH[1], 40 + DAILY_CASH[1]]);
+    assert.strictEqual(fake.docs.get("d1")?.cash, 40 + DAILY_CASH[1], "paid exactly once");
   });
 
   it("gives a guest a session-only calendar", async () => {
     const fake = fakePlayers();
     __setPlayersForTest(fake);
     fake.release();
-    const room = await colyseus.createRoom<WorldState>("world", {});
+    const room = await colyseus.createRoom<GymState>("gym", {});
     const c = await colyseus.connectTo(room, { userId: "guest-q" });
     let result: any = null;
     c.onMessage("noProgress", () => {});
@@ -90,6 +87,7 @@ describe("daily reward room", () => {
     c.send("claimDaily", { day: 0 });
     await sleep(150);
     assert.strictEqual(result?.ok, true);
+    assert.strictEqual(result?.totalCash, DAILY_CASH[0]);
     assert.strictEqual(fake.docs.size, 0, "a guest is never written");
   });
 });

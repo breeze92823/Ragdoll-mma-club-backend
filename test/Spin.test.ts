@@ -2,7 +2,7 @@ import assert from "assert";
 import type { ColyseusTestServer } from "@colyseus/testing";
 
 import type appConfig from "../src/app.config.js";
-import { WorldState } from "../src/rooms/schema/WorldState.js";
+import { GymState } from "../src/rooms/schema/GymState.js";
 import { __setPlayersForTest, type PlayerDoc } from "../src/db.js";
 import { SPIN_CAP, SPIN_EVERY_MS, SPIN_START, SPIN_WEDGES } from "../src/constants.js";
 import { accrue, rollWedge, spinStateFrom } from "../src/spin.js";
@@ -35,14 +35,14 @@ describe("spin wheel", () => {
 
   it("rolls wedges by weight", () => {
     assert.strictEqual(rollWedge(0).id, SPIN_WEDGES[0].id);
-    assert.strictEqual(rollWedge(0.9999999).id, "hugePet");
-    assert.strictEqual(rollWedge(0.36).id, "wins50");
+    assert.strictEqual(rollWedge(0.9999999).id, "cash1500");
+    assert.strictEqual(rollWedge(0.36).id, "cash100");
   });
 
   it("spends a spin, rolls the prize on the server and saves the count", async () => {
-    const fake = fakePlayers([{ _id: "s1", trophies: 5, spins: 2, spinAt: Date.now() + 60_000, version: 1, updatedAt: new Date() }]);
+    const fake = fakePlayers([{ _id: "s1", cash: 5, wins: 3, spins: 2, spinAt: Date.now() + 60_000, version: 1, updatedAt: new Date() }]);
     __setPlayersForTest(fake);
-    const room = await colyseus.createRoom<WorldState>("world", {});
+    const room = await colyseus.createRoom<GymState>("gym", {});
     const c = await colyseus.connectTo(room, { userId: "s1" });
     const got: any[] = [];
     let state: any = null;
@@ -59,23 +59,48 @@ describe("spin wheel", () => {
     c.send("spin");
     await sleep(200);
     assert.strictEqual(got.length, 3);
-    assert.ok(got[0].ok && got[1].ok);
-    assert.ok(SPIN_WEDGES.some((w) => w.id === got[0].id));
-    assert.strictEqual(got[1].spins, 0);
-    assert.deepStrictEqual([got[2].ok, got[2].reason], [false, "none"]);
+    // Paid spins answer after their write, so the refusal may come first.
+    const paid = got.filter((r) => r.ok);
+    assert.strictEqual(paid.length, 2);
+    for (const r of paid) assert.strictEqual(r.cash, SPIN_WEDGES.find((w) => w.id === r.id)?.cash);
+    assert.deepStrictEqual(got.filter((r) => !r.ok).map((r) => r.reason), ["none"]);
+    const total = 5 + paid[0].cash + paid[1].cash;
+    assert.strictEqual(paid[1].totalCash, total);
+    assert.strictEqual(fake.docs.get("s1")?.cash, total, "the server pays the prize");
     assert.strictEqual(fake.docs.get("s1")?.spins, 0);
-    assert.strictEqual(fake.docs.get("s1")?.trophies, 5, "the rest of the save is untouched");
+    assert.strictEqual(fake.docs.get("s1")?.wins, 3, "the rest of the save is untouched");
+  });
 
-    // A client save can't hand itself spins.
-    c.send("saveProgress", { spins: 99, spinAt: 0 });
+  it("gives the spin back and pays nothing when the save fails", async () => {
+    const fake = fakePlayers([{ _id: "s2", cash: 5, spins: 1, spinAt: Date.now() + 60_000, version: 1, updatedAt: new Date() }]);
+    __setPlayersForTest(fake);
+    const room = await colyseus.createRoom<GymState>("gym", {});
+    const c = await colyseus.connectTo(room, { userId: "s2" });
+    const got: any[] = [];
+    c.onMessage("progress", () => {});
+    c.onMessage("spins", () => {});
+    c.onMessage("daily", () => {});
+    c.onMessage("spinResult", (m: any) => got.push(m));
+    fake.release();
     await sleep(150);
-    assert.strictEqual(fake.docs.get("s1")?.spins, 0);
+    const updateOne = fake.updateOne;
+    (fake as any).updateOne = async () => {
+      throw new Error("down");
+    };
+    c.send("spin");
+    await sleep(100);
+    assert.deepStrictEqual([got[0]?.ok, got[0]?.reason, got[0]?.spins], [false, "save", 1]);
+    (fake as any).updateOne = updateOne;
+    c.send("spin");
+    await sleep(100);
+    assert.ok(got[1]?.ok);
+    assert.strictEqual(got[1].totalCash, 5 + got[1].cash);
   });
 
   it("lets a guest spin without saving anything", async () => {
     const fake = fakePlayers();
     __setPlayersForTest(fake);
-    const room = await colyseus.createRoom<WorldState>("world", {});
+    const room = await colyseus.createRoom<GymState>("gym", {});
     const c = await colyseus.connectTo(room, { userId: "guest-q" });
     let res: any = null;
     c.onMessage("noProgress", () => {});

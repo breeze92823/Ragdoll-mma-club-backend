@@ -1,8 +1,8 @@
 {
   "private": true,
-  "name": "bowling-roll-server",
+  "name": "ragdoll-mma-club-server",
   "version": "0.1.0",
-  "description": "Colyseus server for Bowling Roll: progress saving and the room roster",
+  "description": "Colyseus server for Ragdoll MMA Club: the 16-player fight gym, rewards and saved progress",
   "type": "module",
   "main": "build/index.js",
   "engines": {

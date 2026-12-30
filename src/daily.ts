@@ -1,13 +1,12 @@
 import { DAILY_DAYS } from "./constants.js";
 import type { PlayerDoc } from "./db.js";
 
-// Daily Reward (client src/daily.js): a 7-day calendar on the SERVER's clock (UTC days), so a
+// Daily Reward: a 7-day calendar on the SERVER's clock (UTC days), so a
 // changed device clock can't unlock anything. Each new UTC day the player joins (or is online
 // through midnight) unlocks one more day, up to DAILY_DAYS; unlocked days stay claimable until
 // claimed (days need not be consecutive). Once all are claimed, the next new day starts a fresh
-// cycle at day 1. Unlike the rest of the save, the client never writes these fields:
-// claims go through the `claimDaily` message (WorldRoom.ts) and only then does the client grant
-// the reward.
+// cycle at day 1. Claims go through the `claimDaily` message (GymRoom.ts), which stores the claim
+// and pays that day's DAILY_CASH in one write.
 export interface DailyState {
   day: number; // days unlocked this cycle (0..DAILY_DAYS)
   last: number; // UTC day index (utcDay) of the last unlock, -1 = never

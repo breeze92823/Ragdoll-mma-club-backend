@@ -1,70 +1,54 @@
-// Keep in step with the client's src/config.js by hand.
-export const ROOM_MAX_CLIENTS = 50;
+// Players per gym: up to 8 one-on-one fights at once. The deploy workflow reads this number and
+// sends it to Bloxity as `roomSize` (never `seatCap`).
+export const ROOM_MAX_CLIENTS = 16;
 
 // Longest accepted strings.
 export const NAME_MAX = 64;
 // Profile picture URL (Bloxity `pfp`), relayed so other players can draw it.
 export const PFP_MAX_LEN = 512;
-// Presence (presence.ts): the Bloxity avatar JSON relayed for the others to draw, the most pets
-// drawn per player, and the pose bounds (|x|, |y| and z up to `xy` m; z down to -`z` m: a race's
-// track runs far down -Z; speed in m/s).
+// Presence (presence.ts): the Bloxity avatar JSON relayed for the others to draw, and the pose
+// bounds (|x|, |y|, |z| up to `pos` m; speed in m/s).
 export const AVATAR_MAX_LEN = 3000;
-export const PRESENCE_PETS_MAX = 8;
-export const POSE_BOUNDS = { xy: 5000, z: 1e8, speed: 2000 };
+export const POSE_BOUNDS = { pos: 200, speed: 50 };
 
-// Colyseus drops the whole connection for a WebSocket message above this (default 4 KB).
-export const MAX_PAYLOAD_BYTES = 128 * 1024;
+// Colyseus drops the whole connection for a WebSocket message above this. The largest legitimate
+// message is the join options with an avatar JSON (AVATAR_MAX_LEN).
+export const MAX_PAYLOAD_BYTES = 16 * 1024;
 
 // How long a dropped connection (WiFi blip, backgrounded tab) may reconnect with the same session.
 export const RECONNECT_SECONDS = 20;
 
-// Upper bounds for saved values, so a forged payload cannot store a bogus number. Generous
-// ceilings, not game rules: the dearest engine costs ~3.6e28 Wins (client ENGINE gems).
-export const CURRENCY_MAX = 1e33; // trophies (Wins), gems, lightning (energy)
-export const REBIRTHS_MAX = 1e9;
-export const DISTANCE_MAX = 1e15; // personal best race distance, studs
-export const PLAY_SECONDS_MAX = 31_536_000; // ~1 year
+// Upper bounds for saved values, so a damaged document cannot load a bogus number.
+export const CASH_MAX = 1e12;
+export const XP_MAX = 1e12;
+export const FIGHTS_MAX = 1e9; // wins, losses, knockouts, win streak
 
-// Owned catalog ids (client BOATS.list ~20, ENGINE ~34, PARTNER ~20, TRAILS ~29), with slack.
-export const OWNED_MAX = 256;
-// Pets (client PETS): at most PETS_MAX owned, PET_TIERS_MAX craft tiers, slots / storage the
-// counters can grow to.
-export const PETS_MAX = 1000;
-export const PET_TIERS_MAX = 16;
-export const PET_SLOTS_MAX = 50;
-// Online Gifts (client GIFTS.list, 12 of them): claimed indexes and potion counts.
-export const GIFTS_MAX = 64;
-export const POTION_KINDS_MAX = 32;
-export const POTION_COUNT_MAX = 1e9;
-// Daily Reward (client DAILY.days): days in one calendar cycle.
-export const DAILY_DAYS = 7;
+// Daily Reward (daily.ts): the Cash for each day of one calendar cycle.
+export const DAILY_CASH = [100, 150, 200, 250, 350, 500, 1000] as const;
+export const DAILY_DAYS = DAILY_CASH.length;
 
-// Spin wheel (client SPIN in config.js; spin.ts): one free spin every SPIN_EVERY_MS, stored up
-// to SPIN_CAP; a new player starts with SPIN_START. SPINS_MAX bounds a saved count.
+// Spin wheel (spin.ts): one free spin every SPIN_EVERY_MS, stored up to SPIN_CAP; a new player
+// starts with SPIN_START. SPINS_MAX bounds a saved count.
 export const SPIN_EVERY_MS = 15 * 60 * 1000;
 export const SPIN_CAP = 5;
 export const SPIN_START = 1;
 export const SPINS_MAX = 1e6;
-// The wedges' prizes and odds (weights in %). Ids match the client's SPIN.wedges; the client
-// decides what each prize is, the server only which one is won.
+// The wedges' Cash prizes and odds (weights in %). The server rolls and pays; the client only
+// animates. Placeholder amounts until the economy is balanced (Phase 7).
 export const SPIN_WEDGES = [
-  { id: "doubleWins", weight: 35 },
-  { id: "wins50", weight: 25 },
-  { id: "luck", weight: 35 },
-  { id: "wins250", weight: 4.9 },
-  { id: "hugePet", weight: 0.1 },
+  { id: "cash50", cash: 50, weight: 35 },
+  { id: "cash100", cash: 100, weight: 30 },
+  { id: "cash200", cash: 200, weight: 20 },
+  { id: "cash400", cash: 400, weight: 12 },
+  { id: "cash1500", cash: 1500, weight: 3 },
 ] as const;
 
-// Leaderboards (leaderboard.ts; client plaza.js boards): the saved doc fields ranked (Rebirth,
-// Wins, Power, Playtime), rows per board and how often the lists are re-read and re-sent.
-export const LEADERBOARD_STATS = ["rebirths", "trophies", "energy", "playtime"] as const;
+// Leaderboards (leaderboard.ts): the saved doc fields ranked, rows per board and how often the
+// lists are re-read and re-sent.
+export const LEADERBOARD_STATS = ["wins", "knockouts", "bestStreak"] as const;
 export type LeaderboardStat = (typeof LEADERBOARD_STATS)[number];
 export const LEADERBOARD_SIZE = 10;
 export const LEADERBOARD_EVERY_MS = 60 * 1000;
-
-// Ids from the client's catalogs (boats, engines incl. `ladder-N`, partners, trails, pet kinds,
-// potions): camelCase slugs, so nothing odd is stored.
-export const ID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
 // The client's per-browser fallback id for players who are not signed in to Bloxity.
 // Guests are never persisted.
